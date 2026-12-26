@@ -1,0 +1,67 @@
+name: userdata
+
+# Build only the userdata-root.img for a first installation of DBY-W09.
+# It uses the same pinned core/UEFI and macOS runner as package.yml but does not
+# rebuild the kernel or payload. The image is large; artifact retention is short.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the userdata image"
+        type: choice
+        options: ["ipados-17.7.11-21H461"]
+        default: "ipados-17.7.11-21H461"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: userdata-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  OS_PROFILE: ${{ inputs.os }}
+
+jobs:
+  userdata:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - name: UniXNU core
+        run: |
+          git clone --branch dby-w09 https://github.com/bangbang0822/UniXNU-core-dby-w09.git UniXNU
+          git -C UniXNU checkout --detach 7b5551f27d0eb576b4b6cb38b63c76c7d1361c77
+          git -C UniXNU submodule update --init --recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: WQSQW/uefi-dby_w09
+          path: uefi-dby_w09
+          submodules: recursive
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja glslang bison flex shaderc spirv-tools blacktop/tap/ipsw
+      - name: build userdata image
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-dby_w09
+        run: |
+          cd UniXNU
+          ./unixnu fetch --os "$OS_PROFILE" -D ../device
+          ./unixnu defconfig dby_w09_defconfig --os "$OS_PROFILE" -D ../device
+          ./unixnu build userdata --dry-run --os "$OS_PROFILE" -D ../device
+          ./unixnu build userdata --os "$OS_PROFILE" -D ../device
+      - name: userdata artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-${{ inputs.os }}
+          retention-days: 2
+          if-no-files-found: error
+          path: |
+            UniXNU/out/dby-w09/*/*/userdata/userdata-root.img
+            UniXNU/out/dby-w09/*/*/userdata/userdata-root.json
