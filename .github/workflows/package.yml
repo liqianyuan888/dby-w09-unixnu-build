@@ -151,6 +151,9 @@ jobs:
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          # prepare-xnu-source.py lists Apple OSS sources through the GitHub API; anonymous
+          # calls from hosted runners hit HTTP 403 rate limits once the tree is large.
+          GITHUB_TOKEN: ${{ github.token }}
           UNIXNU_UEFI: ${{ github.workspace }}/uefi-dby_w09
           INIT_DATA: ${{ inputs.init_data }}
         run: |
