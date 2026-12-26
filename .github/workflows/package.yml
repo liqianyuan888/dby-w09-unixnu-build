@@ -143,6 +143,32 @@ jobs:
             echo "Restore the seed produced for this unit, or run with init_data=true to build one here (the runner has the macOS hdiutil that the seed tool needs)." >&2
             exit 1
           fi
+      # Bootstrap candidate: a fresh output tree has no prior prelinked kernel, and the
+      # HID/display archive builders require one (README's private-input boundary). Build
+      # a base kernel with no device archives, then seed its prelink as the candidate.
+      - name: bootstrap candidate
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-dby_w09
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          ./unixnu fetch --os "$OS_PROFILE" -D ../device
+          ./unixnu defconfig dby_w09_bootstrap_defconfig -D ../device
+          ./unixnu build kernel -j 4 -D ../device --uefi "$UNIXNU_UEFI"
+          BOOT=$(./unixnu status --json -D ../device | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')
+          echo "bootstrap output: $BOOT"
+          ./unixnu defconfig dby_w09_defconfig -D ../device
+          MAIN=$(./unixnu status --json -D ../device | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')
+          ./unixnu tree -D ../device
+          mkdir -p "$MAIN/tree/build/xnu-prelink" "$MAIN/tree/build/display-analysis"
+          for n in native-owner-ufs-cpu-desktop-v9-hid-init-candidate native-owner-mobile-graphics-candidate; do
+            cp "$BOOT/kernel/kernel.macho" "$MAIN/tree/build/xnu-prelink/$n.macho"
+            cp "$BOOT/kernel/kernel.json" "$MAIN/tree/build/xnu-prelink/$n.json"
+          done
+          cp ../device/repro/reference/mobile-graphics-legacy-abi.json "$MAIN/tree/build/display-analysis/mobile-graphics-legacy-abi.json"
+          echo "seeded reference candidates into $MAIN/tree/build/xnu-prelink"
       # init_data is for a repository that has no seed cache yet: the runtime step then builds a new
       # seed on the runner and rewrites CONFIG_XNU_OWNER_DATA_VOLUME_UUID before the kernel compiles,
       # so the images belong to that seed. The seed is cached at the end of the run, so later runs do
@@ -216,6 +242,15 @@ jobs:
             UniXNU/out/dby-w09/${{ inputs.os }}/dby_w09/runtime/data.dbr
             UniXNU/out/dby-w09/${{ inputs.os }}/dby_w09/runtime/inputs.json
           key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}
+      - name: build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ inputs.os }}
+          retention-days: 2
+          if-no-files-found: warn
+          path: |
+            UniXNU/out/dby-w09/*/*/logs/*.log
       - name: installation seed backup
         if: always()
         uses: actions/upload-artifact@v4
