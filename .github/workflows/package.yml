@@ -196,6 +196,31 @@ jobs:
           bash "$WIFI/tools/fetch-sources.sh"
           cp -R "$GITHUB_WORKSPACE/device/drivers/QcaBluetooth/." "$DEPS/QcaBluetooth/"
           python3 "$DEPS/QcaBluetooth/tools/prepare-linux.py"
+      # macos-15's Xcode clang does not know some newer warning flags and the archive
+      # recipes add them together with -Werror. Add the standard spelling so both the
+      # macos-26 and the older fallback runner can compile the same sources.
+      - name: clang warning compatibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          a = "'-Wno-unnecessary-virtual-specifier'"
+          b = "'-Wno-unnecessary-virtual-specifier', '-Wno-unknown-warning-option'"
+          c = '"-Wno-unnecessary-virtual-specifier"'
+          d = '"-Wno-unnecessary-virtual-specifier", "-Wno-unknown-warning-option"'
+          files = list(Path('UniXNU/scripts').glob('*.py')) + list(Path('device/scripts').glob('*.py'))
+          files += list(Path('UniXNU/out').glob('**/tree/scripts/*.py'))
+          n = 0
+          for file in files:
+              try:
+                  text = file.read_text()
+              except OSError:
+                  continue
+              new = text.replace(a, b).replace(c, d)
+              if new != text:
+                  file.write_text(new)
+                  n += 1
+          print(f'clang warning compatibility: patched {n} scripts')
+          PY
       - name: package
         working-directory: device
         env:
