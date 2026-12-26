@@ -81,7 +81,7 @@ jobs:
           # by the Vulkan runtime build") before it configures Mesa's Vulkan runtime; bison and flex
           # generate src/freedreno/ir3/ir3_parser.c, and macOS ships bison 2.3, which cannot; shaderc
           # and spirv-tools are what gen-turnip-smoke-shaders.py runs (`glslc` then `spirv-val`).
-          brew install dtc llvm lld cmake mtools ninja glslang bison flex shaderc spirv-tools \
+          brew install dtc llvm lld cmake mtools ninja glslang bison flex shaderc spirv-tools openssl@3 \
                        blacktop/tap/ipsw
           # The Metal bridge is a Rust static library and build-adreno-metal-bridge.py asks for the
           # pinned toolchain by name (`cargo +1.98.0`), which the image's default Rust does not have.
@@ -196,6 +196,12 @@ jobs:
           bash "$WIFI/tools/fetch-sources.sh"
           cp -R "$GITHUB_WORKSPACE/device/drivers/QcaBluetooth/." "$DEPS/QcaBluetooth/"
           python3 "$DEPS/QcaBluetooth/tools/prepare-linux.py"
+      - name: source OS and SystemOS disk images
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          ./unixnu ipsw fetch OS 'Cryptex1,SystemOS' -D ../device
+          df -h /
       # macos-15's Xcode clang does not know some newer warning flags and the archive
       # recipes add them together with -Werror. Add the standard spelling so both the
       # macos-26 and the older fallback runner can compile the same sources.

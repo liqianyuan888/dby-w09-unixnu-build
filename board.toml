@@ -274,6 +274,10 @@ archives = [
   # 由 build-xnu-4k-baseline.sh:769 以 -Wl,-force_load 链进去。位置就是原来设备层脚本位的位置：
   # 整个 archives 段在内核第一次（bootstrap）pass 之后运行。
   "component:QcomXnuUsbDebug",
+  # Owner-signed OS/SystemOS VerifiedRoot policy and libVerifiedRootProbe.a, generated from
+  # the IPSW windows with a fresh owner key and VerifiedRoot's own C verifier. This runs
+  # after the bootstrap compile record exists; public CI has no handover archive to copy.
+  "ci-verified-root.py",
 ]
 
 # ---------------------------------------------------------------------------
