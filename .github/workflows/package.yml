@@ -173,6 +173,29 @@ jobs:
       # seed on the runner and rewrites CONFIG_XNU_OWNER_DATA_VOLUME_UUID before the kernel compiles,
       # so the images belong to that seed. The seed is cached at the end of the run, so later runs do
       # not need the input again.
+      # The Wi-Fi stack (Ath12kWifi) and Bluetooth (QcaBluetooth) are not core submodules.
+      # repro/deps.sh fetches and prepares them; the GitHub workflow must do the same.
+      - name: wifi and bluetooth dependencies
+        run: |
+          set -euo pipefail
+          DEPS="$GITHUB_WORKSPACE/deps/drivers"
+          mkdir -p "$DEPS/Ath12kWifi" "$DEPS/QcaBluetooth"
+          if [ ! -d "$DEPS/Ath12kWifi/.git" ]; then
+            git init -q "$DEPS/Ath12kWifi"
+            git -C "$DEPS/Ath12kWifi" remote add origin https://github.com/UniXNU/Ath12kWifi.git
+            git -C "$DEPS/Ath12kWifi" fetch --depth=1 origin 28de7b91d7a880682b777e0e3564245a99dbc3f5
+            git -C "$DEPS/Ath12kWifi" checkout -q --detach FETCH_HEAD
+          fi
+          WIFI="$DEPS/Ath12kWifi"
+          prep_hash=$(sha256sum "$WIFI/tools/prepare.sh" | cut -d' ' -f1)
+          if [ "$prep_hash" = "82180265050a53a230321cac24a36fe419b93bd3a7df4bb77d2f83bc96cee7b5" ]; then
+            git -C "$WIFI" apply "$GITHUB_WORKSPACE/device/repro/patches/ath12k.patch"
+          fi
+          echo "eadc7bc3fe347df72e807f614fc3210e1956b8975f9173dbd417b9dab81ea85f  $WIFI/tools/prepare.sh" | sha256sum -c -
+          python3 "$GITHUB_WORKSPACE/device/repro/sparse.py" "$WIFI"
+          bash "$WIFI/tools/fetch-sources.sh"
+          cp -R "$GITHUB_WORKSPACE/device/drivers/QcaBluetooth/." "$DEPS/QcaBluetooth/"
+          python3 "$DEPS/QcaBluetooth/tools/prepare-linux.py"
       - name: package
         working-directory: device
         env:
@@ -182,6 +205,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           UNIXNU_UEFI: ${{ github.workspace }}/uefi-dby_w09
           INIT_DATA: ${{ inputs.init_data }}
+          DBY_ATH12K_WIFI_DIR: ${{ github.workspace }}/deps/drivers/Ath12kWifi
+          DBY_QCA_BLUETOOTH_DIR: ${{ github.workspace }}/deps/drivers/QcaBluetooth
+          DBY_UNIXNU_CORE: ${{ github.workspace }}/UniXNU
+          DBY_DEVICE_PACKAGE: ${{ github.workspace }}/device/package
         run: |
           if [ "$INIT_DATA" = "true" ]; then
             scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-dby_w09 --init-data
