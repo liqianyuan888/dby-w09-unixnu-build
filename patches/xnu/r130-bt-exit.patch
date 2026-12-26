@@ -1,0 +1,17 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2032,6 +2032,14 @@
+ 	}
+ 
+ skipcheck:
++	if (strcmp(p->p_comm, "bluetoothd") == 0) {
++		os_reason_t bt_reason = p->p_exit_reason;
++		printf("[R130 BTEXIT] pid=%d status=%x ns=%u code=%llu corpse=%d\n",
++		    proc_getpid(p), (unsigned)rv,
++		    bt_reason ? (unsigned)bt_reason->osr_namespace : 0u,
++		    bt_reason ? (unsigned long long)bt_reason->osr_code : 0ULL,
++		    (int)create_corpse);
++	}
+ 	if (task_is_driver(task) && PROC_HAS_EXITREASON(p)) {
+ 		IOUserServerRecordExitReason(task, p->p_exit_reason);
+ 	}

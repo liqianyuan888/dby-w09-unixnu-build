@@ -1,0 +1,40 @@
+--- a/package/HidInputProbe.cpp
++++ b/package/HidInputProbe.cpp
+@@ -141,7 +141,7 @@
+         OSNumber *usage=pair?OSDynamicCast(OSNumber,pair->getObject("DeviceUsage")):nullptr;
+         if(!page || !usage){++bad;continue;}
+         unsigned a=page->unsigned32BitValue(),b=usage->unsigned32BitValue();
+-        mask|=(a==1 && b==6)?1u:(a==13 && b==4)?2u:(a==12 && b==1)?4u:8u;
++        mask|=(a==1 && b==2)?16u:(a==1 && b==1)?32u:(a==1 && b==6)?1u:(a==13 && b==4)?2u:(a==12 && b==1)?4u:8u;
+     }
+     kprintf("[hid state] sample=%u layer=%s primary=%u/%u pairs=%s count=%u mask=%u bad=%u ke=%s\n",
+         sample,layer,pg?pg->unsigned32BitValue():~0u,us?us->unsigned32BitValue():~0u,
+@@ -309,10 +309,10 @@
+ 
+ // R120: sample published HID services on the existing match worker, outside the input loop.
+ static void dbyListHidServices() {
+-    for(unsigned pass=1;pass<=4;pass++) {
+-        IOSleep(pass==1?5000:60000);
+-        const char *classes[]={"IOHIDEventService","IOHIDDevice","IOHIKeyboard"};
+-        for(unsigned c=0;c<3;c++) {
++    for(unsigned pass=1;pass<=32;pass++) {
++        IOSleep(pass==1?5000:15000);
++        const char *classes[]={"IOHIDEventService","IOHIDDevice","IOHIKeyboard","IOHIDUserDevice","IOHIDResource","IOHIDInterface"};
++        for(unsigned c=0;c<sizeof(classes)/sizeof(classes[0]);c++) {
+             OSDictionary *m=IOService::serviceMatching(classes[c]);
+             OSIterator *it=m?IOService::getMatchingServices(m):nullptr;
+             unsigned n=0;
+@@ -322,11 +322,10 @@
+                 ++n;
+                 IORegistryEntry *e=OSDynamicCast(IORegistryEntry,obj);
+                 if(!e)continue;
+-                kprintf("[R120 hid] pass=%u base=%s id=%llx class=%s\n",pass,classes[c],
+-                    (unsigned long long)e->getRegistryEntryID(),e->getMetaClass()->getClassName());
++                kprintf("[R142 hid] pass=%u base=%s class=%s\n",pass,classes[c],e->getMetaClass()->getClassName());
+                 dbyHidReadback(e,classes[c],pass);
+             }
+-            kprintf("[R120 list] pass=%u base=%s iterator=%u count=%u capped=%u\n",
++            kprintf("[R142 list] pass=%u base=%s iterator=%u count=%u capped=%u\n",
+                 pass,classes[c],it?1u:0u,n,n==32?1u:0u);
+             OSSafeReleaseNULL(it);OSSafeReleaseNULL(m);
+         }

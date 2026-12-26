@@ -1,0 +1,189 @@
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -415,6 +415,8 @@
+     at=put(out,at,cap,row,sizeof row);
+     snprintf(row,sizeof row,"[R152 MUX] set=%u type=%u configurator=%u sample=%u",u[40],u[41],u[42],u[28]);
+     at=put(out,at,cap,row,sizeof row);
++    snprintf(row,sizeof row,"[R153 EDGE] port=%u hostprop=%u connect=%u disconnect=%u sent=%u",u[32],u[44],u[33],u[34],u[43]);
++    at=put(out,at,cap,row,sizeof row);
+     extern volatile uint32_t dby_config_maps[5];
+     snprintf(row,sizeof row,"[R129 MAP] files=%u named=%u plugin=%u ok=%u exec=%u",
+              dby_config_maps[0],dby_config_maps[1],dby_config_maps[2],dby_config_maps[3],dby_config_maps[4]);
+--- a/package/DbyBattery.cpp
++++ b/package/DbyBattery.cpp
+@@ -197,6 +197,8 @@
+ // definition this tree gives every native_* stats array, package/BootLog.c:108 reads it as int32_t[16],
+ // and AppleARMBacklight.cpp:54 and upstream's ShengBattery.cpp:34 are extern-only for the same reason.
+ extern "C" {extern volatile int32_t native_battery_stats[16];}
++// One writer (the battery sampling thread). USB reads only this exported classification.
++extern "C" { uint32_t dby_usb_cable_sample; }
+ // The panel's stage ring (declared in kern/boot_progress.h, defined at package/BootProgress.c:682).
+ // Declared by hand and weak for the two reasons package/BootLog.c:43 records: the header turns this call
+ // into an empty macro unless the tree defines XNU_BOOT_PROGRESS, so the far side of the boundary is
+@@ -5863,6 +5865,26 @@
+     // "unknown" is said. registerService() happens once, after the first dictionary is in place, the
+     // way upstream's publish() does it (ShengBattery.cpp:136-141).
+     void publish(const Sample &s) {
++        // R153: use only this cycle's existing Huawei USBIN and APSD results.
++        // Unknown reads do not synthesize a cable edge. An ICL lock can skip APSD.
++        uint32_t cable = 0;
++        if (has(s, kFieldPlug)) {
++            if (!s.plug) cable = 1;
++            else if (s.apsd >= 0 && s.apsr >= 0 && (s.apsd & (1u << kApsdDoneBit)))
++                cable = (s.apsr == kSdpResultBit || s.apsr == kCdpResultBit) ? 2u : 3u;
++        }
++        // Keep the last qualified port during a locked cycle only while plugged.
++        // A qualified non-data edge survives a replug between two worker ticks.
++        const uint32_t prev = __atomic_load_n(&dby_usb_cable_sample, __ATOMIC_RELAXED);
++        uint32_t epoch = prev & ~15u;
++        uint32_t last = (prev >> 2) & 3u;
++        if (!cable && has(s, kFieldPlug) && s.plug == 1 && iclLocked && s.apsd < 0 && last == 2)
++            cable = last;
++        if (cable && cable != last) {
++            if (last == 2) epoch += 16u;
++            last = cable;
++        }
++        __atomic_store_n(&dby_usb_cable_sample, epoch | (last << 2) | cable, __ATOMIC_RELEASE);
+         if (!has(s, kFieldSoc) && !has(s, kFieldV) && !has(s, kFieldI) && !has(s, kFieldStage) &&
+             !has(s, kFieldPlug) && !has(s, kFieldOnline) && !has(s, kFieldTerminal)) {
+             return;   // nothing answered, so there is no power source to describe
+--- a/experiments/usb/QcomDwc3Sm8250.cpp
++++ b/experiments/usb/QcomDwc3Sm8250.cpp
+@@ -14,6 +14,7 @@
+ extern "C" {
+ IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+ volatile uint32_t dby_dwc3_stats[48];
++extern uint32_t dby_usb_cable_sample;
+ }
+ 
+ namespace {
+@@ -171,8 +172,19 @@
+     // AppleUSBXDCI calls these when the first periodic endpoint opens and the last closes (Apple's fabric bandwidth): nothing here.
+     void XDCI_PERIODIC_ON() override {}
+     void XDCI_PERIODIC_OFF() override {}
+-    // The family's power states: 4 starts the bus (the cable-connected path of Apple's SoC classes), 0 takes it off.
+-    IOReturn cable(bool connected) {return changePowerStateTo(connected ? 4 : 0);}
++    // 21H461 T8011 cable handler 0x655aed8/0x655aee0 uses the family gates
++    // in slots 204/205. Never invoke goOnBus or the power hooks directly.
++    bool cableEdge(bool connected) {
++        const IOOptionBits state = getState();
++        if ((state & kIOServiceInactiveState) || !(state & kIOServiceRegisteredState)) return false;
++        // start saves the command gate at +136. Slot 204 dereferences it unconditionally.
++        void *gate = nullptr;
++        __builtin_memcpy(&gate, self() + 136, sizeof(gate));
++        if (!gate) return false;
++        if (connected) opaque204();
++        else opaque205();
++        return true;
++    }
+ };
+ OSDefineMetaClassAndStructors(QcomDwc3Xdci, AppleUSBXDCI)
+ 
+@@ -202,6 +214,29 @@
+ extern "C" void dby_dwc3_stat(unsigned index, uint32_t value) {if (index < 48) dby_dwc3_stats[index] = value;}
+ 
+ // After the module's metaclasses are registered: publish the provider and start the controller in the device role.
++// R153 resource action runs synchronously under the recursive registry property lock.
++struct HostProperty {
++    OSString *value;
++    bool install;
++    static IOReturn update(OSObject *target, void *arg, void *, void *, void *) {
++        auto *service = static_cast<IOService *>(target);
++        auto *prop = static_cast<HostProperty *>(arg);
++        const char *key = "AppleUSBCableType";
++        OSObject *old = service->getProperty(key);
++        if (!prop->install) {
++            if (old == prop->value) service->removeProperty(key);
++            return kIOReturnSuccess;
++        }
++        if (old) return old == prop->value ? kIOReturnSuccess : kIOReturnBusy;
++        return service->setProperty(key, prop->value) ? kIOReturnSuccess : kIOReturnError;
++    }
++    bool apply(bool on) {
++        IOService *resources = IOService::getResourceService();
++        install = on;
++        return resources && resources->runPropertyAction(update, resources, this) == kIOReturnSuccess;
++    }
++};
++// R153 end resource
+ static uint32_t serviceCount(const char *name) {
+     OSDictionary *match=IOService::serviceMatching(name);
+     OSIterator *it=match?IOService::getMatchingServices(match):nullptr;
+@@ -250,25 +285,39 @@
+         }
+         dby_dwc3_stats[38] = controller->getState();
+         if (controller->isInactive()) {stage(-17); return;}
+-        // A USB host on the cable: lockdownd's launch event, then the family goes on the bus once configd's description arrives.
+-        IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
+-        dby_dwc3_stats[44] = 1;
+-        // R125: requestPowerState returns before queuing when PM is not initialized.
+-        // Retry only this case on the dedicated worker, never an accepted request.
+-        IOReturn rc = controller->cable(true);
+-        dby_dwc3_stats[45] = (uint32_t)rc;
+-        dby_dwc3_stats[20] = (uint32_t)rc;
+-        for (unsigned attempt=1; rc==kIOPMNotYetInitialized && attempt<=120; ++attempt) {
+-            IOSleep(500);
+-            if (controller->isInactive()) {stage(-17); return;}
+-            rc = controller->cable(true);
+-            dby_dwc3_stats[20] = (uint32_t)rc;
+-            dby_dwc3_stats[46] = attempt;
+-        }
+-        dby_dwc3_stats[38] = controller->getState();
++        // R153: one dispatch per observed host edge on the dedicated worker.
++        HostProperty property = {OSString::withCString("USBHost"), false};
++        if (!property.value) {stage(-18); return;}
++        bool connected = false;
++        unsigned sample = 0, delay = 0;
++        uint32_t previous = 0, sentEpoch = 0;
++        dby_dwc3_stats[20] = 0xffffffffu; // no PM request in this version
+         stage(12);
+-        for(unsigned sample=1;sample<=12;++sample) {
++        for (;;) {
+             IOSleep(2000);
++            if (controller->isInactive()) {
++                property.apply(false);
++                OSSafeReleaseNULL(property.value);
++                dby_dwc3_stats[44] = 0;
++                stage(-17);
++                return;
++            }
++            const uint32_t token = __atomic_load_n(&dby_usb_cable_sample, __ATOMIC_ACQUIRE);
++            const uint32_t port = token & 3u;
++            const uint32_t epoch = token & ~15u;
++            dby_dwc3_stats[32] = port;
++            const bool detach = connected && epoch != sentEpoch;
++            const bool host = port == 2 && !detach;
++            const bool pending = detach || (host && !connected);
++            if (token != previous) {sample = delay = 0; previous = token;}
++            if (!host && (!connected || detach) && dby_dwc3_stats[44] && property.apply(false))
++                dby_dwc3_stats[44] = 0;
++            if (sample >= 12) {
++                if (!pending || ++delay < 15) continue;
++                delay = 0; // late services: one query every 30 seconds
++            }
++            if (sample < 12) ++sample;
++            dby_dwc3_stats[38] = controller->getState();
+             dby_dwc3_stats[25]=serviceCount("IOUSBDeviceController");
+             dby_dwc3_stats[26]=serviceCount("IOUSBDeviceInterface");
+             dby_dwc3_stats[27]=serviceCount("AppleUSBDeviceMux");
+@@ -279,6 +328,20 @@
+             OSSafeReleaseNULL(obj);
+             dby_dwc3_stats[42] = serviceCount("IOUSBDeviceConfigurator");
+             dby_dwc3_stats[28]=sample;
++            if (!pending) continue;
++            const uint32_t mux = dby_dwc3_stats[27];
++            if (host) {
++                dby_dwc3_stats[44] = property.apply(true) ? 1u : 0u;
++                if (!dby_dwc3_stats[44] || mux == 0 || mux > 32) continue;
++                if (__atomic_load_n(&dby_usb_cable_sample, __ATOMIC_ACQUIRE) != token) continue;
++            }
++            if (!controller->cableEdge(host)) continue;
++            connected = host;
++            sentEpoch = epoch;
++            const unsigned index = connected ? 33u : 34u;
++            dby_dwc3_stats[index] = dby_dwc3_stats[index] + 1u;
++            dby_dwc3_stats[43] = connected ? 1u : 0u;
++            sample = delay = 0;
+         }
+     } while (false);
+ }

@@ -1,0 +1,60 @@
+--- a/package/DbyWifiSupplicant.c
++++ b/package/DbyWifiSupplicant.c
+@@ -77,6 +77,9 @@
+   enum sup_state state;
+   uint64_t state_since_ms;
+   bool scan_retried;
++  bool join_scan_pending;
++  uint32_t join_scan_seq;
++  unsigned scan_skip_logs;
+ 
+   /* Requested target */
+   uint8_t req_ssid[32];
+@@ -183,6 +186,7 @@
+   S.req_freq = 0;
+   S.req_secure = false;
+   S.scan_retried = false;
++  S.join_scan_pending = false;
+   memset(S.bssid, 0, sizeof S.bssid);
+   S.freq = 0;
+   S.state = SUP_IDLE;
+@@ -230,6 +234,7 @@
+ static void send_scan(const uint8_t *ssid, size_t ssid_len, uint32_t freq_mhz) {
+   uint8_t buf[192];
+   uint8_t ssids[66];
++  if (S.state == SUP_WAIT_SCAN_FOR_JOIN) S.join_scan_pending = false;
+   size_t ssids_bytes = 33;
+   memset(ssids, 0, sizeof ssids);
+   if (ssid && ssid_len > 0 && ssid_len <= 32) {
+@@ -251,7 +256,11 @@
+     if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, fbytes, sizeof fbytes)) return;
+   }
+   int rc = send_builder(&b);
+-  lx_log(6, "dby-sup: scan sent ssid_len=%u freq=%u rc=%d", (unsigned)ssid_len, freq_mhz, rc);
++  if (S.state == SUP_WAIT_SCAN_FOR_JOIN && rc == NW_CONTROL_OK) {
++    S.join_scan_seq = S.seq;
++    S.join_scan_pending = true;
++  }
++  lx_log(6, "dby-sup: R168 scan sent ssid_len=%u freq=%u rc=%d", (unsigned)ssid_len, freq_mhz, rc);
+ }
+ 
+ static int hex_nibble(char c) {
+@@ -748,6 +757,18 @@
+     return;
+   }
+ 
++  /* A stale scan reply can carry the new generation. Match the original
++   * sequence as well. The frontend already retires a UI scan on JOIN. */
++  if (op == NW_CONTROL_SCAN && S.state == SUP_WAIT_SCAN_FOR_JOIN) {
++    if (!S.join_scan_pending || view->header.sequence != S.join_scan_seq) {
++      if (S.scan_skip_logs < 4) {
++        ++S.scan_skip_logs;
++        lx_log(6, "dby-sup: R168 ignored unrelated scan reply status=%d", status);
++      }
++      return;
++    }
++    S.join_scan_pending = false;
++  }
+   if (op == NW_CONTROL_SCAN && status != NW_CONTROL_OK) {
+     lx_log(4, "dby-sup: scan rejected status=%d", status);
+     if (S.state == SUP_WAIT_SCAN_FOR_JOIN) {

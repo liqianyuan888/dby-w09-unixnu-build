@@ -1,0 +1,19 @@
+--- a/package/DbyWifiSupplicant.c
++++ b/package/DbyWifiSupplicant.c
+@@ -351,8 +351,14 @@
+         return true;
+       }
+     }
+-  }
+-  /* Pass 2: strongest BSS with matching SSID. */
++    /* R164: keep an explicit unicast BSSID pinned across the existing
++     * directed scan and full-band retry. Never substitute a namesake. */
++    if (!(S.req_bssid[0] & 1u)) {
++      lx_log(6, "dby-sup: R164 pinned target absent, retry=%u", S.scan_retried ? 1u : 0u);
++      return false;
++    }
++  }
++  /* Pass 2: strongest BSS with matching SSID for unpinned requests. */
+   for (int i = 0; i < count; i++) {
+     struct nw_bss_info b;
+     if (nw_wifi_bss_get(i, &b) != 0) continue;

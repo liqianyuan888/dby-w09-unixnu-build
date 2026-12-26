@@ -1,0 +1,43 @@
+--- a/patches/xnu/series
++++ b/patches/xnu/series
+@@ -39,3 +39,4 @@
+ r117-encoder-observe.patch
+ r130-bt-exit.patch
+ r131-bt-frame.patch
++r163-hid-io.patch
+--- /dev/null
++++ b/patches/xnu/r163-hid-io.patch
+@@ -0,0 +1,33 @@
++--- a/iokit/Kernel/IOUserClient.cpp
+++++ b/iokit/Kernel/IOUserClient.cpp
++@@ -31,6 +31,7 @@
++ #include <IOKit/IOKitServer.h>
++ #include <IOKit/IOKitKeysPrivate.h>
++ #include <IOKit/IOUserClient.h>
+++#include <pexpert/pexpert.h>
++ #include <IOKit/IOService.h>
++ #include <IOKit/IORegistryEntry.h>
++ #include <IOKit/IOCatalogue.h>
++@@ -6435,6 +6436,22 @@
++ 	}
++ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
++ 
+++	// R163: bounded status samples only. No report contents, arguments or IDs.
+++	if ((selector == 0 || selector == 2) &&
+++	    !strcmp(getMetaClass()->getClassName(), "IOHIDResourceDeviceUserClient")) {
+++		char owner[17] = {};
+++		proc_selfname(owner, sizeof(owner));
+++		if (!strcmp(owner, "bluetoothd")) {
+++			static unsigned int samples[2][2] = {};
+++			const unsigned int ok = ret == kIOReturnSuccess;
+++			const unsigned int n = __atomic_add_fetch(&samples[selector == 2][ok], 1u, __ATOMIC_RELAXED);
+++			if (n && (n <= 4 || !(n & (n - 1)))) {
+++				kprintf("[R163 hidio] sel=%u ok=%u n=%u rc=%08x\n",
+++				    (unsigned)selector, ok, n, (unsigned)ret);
+++			}
+++		}
+++	}
+++
++ 	return ret;
++ }
++ 

@@ -1,0 +1,79 @@
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -420,6 +420,13 @@
+     snprintf(row,sizeof row,"[R154 TRANSPORT] active=%u inactive=%u",
+              __atomic_load_n(&u[7],__ATOMIC_RELAXED),__atomic_load_n(&u[8],__ATOMIC_RELAXED));
+     at=put(out,at,cap,row,sizeof row);
++    extern uint32_t dby_usb_refresh[4];
++    snprintf(row,sizeof row,"[R157 APSD] sampled=%u pending=%u failed=%u deferred=%u",
++             __atomic_load_n(&dby_usb_refresh[0],__ATOMIC_RELAXED),
++             __atomic_load_n(&dby_usb_refresh[1],__ATOMIC_RELAXED),
++             __atomic_load_n(&dby_usb_refresh[2],__ATOMIC_RELAXED),
++             __atomic_load_n(&dby_usb_refresh[3],__ATOMIC_RELAXED));
++    at=put(out,at,cap,row,sizeof row);
+     extern volatile uint32_t dby_config_maps[5];
+     snprintf(row,sizeof row,"[R129 MAP] files=%u named=%u plugin=%u ok=%u exec=%u",
+              dby_config_maps[0],dby_config_maps[1],dby_config_maps[2],dby_config_maps[3],dby_config_maps[4]);
+--- a/package/DbyBattery.cpp
++++ b/package/DbyBattery.cpp
+@@ -198,7 +198,8 @@
+ // and AppleARMBacklight.cpp:54 and upstream's ShengBattery.cpp:34 are extern-only for the same reason.
+ extern "C" {extern volatile int32_t native_battery_stats[16];}
+ // One writer (the battery sampling thread). USB reads only this exported classification.
+-extern "C" { uint32_t dby_usb_cable_sample; }
++extern "C" { uint32_t dby_usb_cable_sample; uint32_t dby_usb_refresh[4]; }
++extern "C" int dby_usb_prepared(void);
+ // The panel's stage ring (declared in kern/boot_progress.h, defined at package/BootProgress.c:682).
+ // Declared by hand and weak for the two reasons package/BootLog.c:43 records: the header turns this call
+ // into an empty macro unless the tree defines XNU_BOOT_PROGRESS, so the far side of the boundary is
+@@ -5760,7 +5761,35 @@
+         // The controller is the last thing in the cycle: it judges the bytes this cycle read and its
+         // own transactions are counted separately, so a row always says what was asked and what the
+         // real-time status said afterwards.
++        // R156: when the input-current ladder is locked it skips both APSD reads.
++        // Only the battery sampler touches the arbiter. Do not retry an earlier
++        // failure or change the charging decision. Same registers as runIcl.
++        const bool skippedApsd = iclLocked && iclWrite;
+         runIcl(s, full);
++        if (skippedApsd && iclLocked && has(s, kFieldPlug) && s.plug == 1 &&
++            s.rtRaw >= 0 && !over && !s.engineSilent && dby_usb_prepared()) {
++            // R157: the PD fast timer and sampler share this work loop.
++            // Never compete for the bus or set engineSilent while a frame
++            // is staged, the timer is armed or negotiation is in progress.
++            if (pdRtFastArmed || pdRtTxPending || pdRtInFastWindow()) {
++                __atomic_fetch_add(&dby_usb_refresh[3], 1u, __ATOMIC_RELAXED);
++            } else {
++                uint8_t stat = 0, res = 0;
++                const Why sw = readByte(kPpidUsb, kAdApsdStatus, &stat, s);
++                unsigned outcome = 2; // no complete answer
++                if (sw == kWhyOk) {
++                    if (!(stat & (1u << kApsdDoneBit))) {
++                        outcome = 1; // still pending
++                    } else if (readByte(kPpidUsb, kAdApsdResult, &res, s) == kWhyOk) {
++                        s.apsd = static_cast<int>(stat);
++                        s.apsr = static_cast<int>(res & kApsdResultMask);
++                        outcome = 0;
++                    }
++                }
++                __atomic_fetch_add(&dby_usb_refresh[outcome], 1u, __ATOMIC_RELAXED);
++            }
++        }
++        // R156 end refresh
+ 
+         // THE ARBITER'S VERDICT FOR THIS CYCLE, handed to the fast window. `over` is live()'s early exit;
+         // s.engineSilent is the same fact for the reads and writes nothing gates - a cycle that could not
+@@ -5873,13 +5902,11 @@
+             else if (s.apsd >= 0 && s.apsr >= 0 && (s.apsd & (1u << kApsdDoneBit)))
+                 cable = (s.apsr == kSdpResultBit || s.apsr == kCdpResultBit) ? 2u : 3u;
+         }
+-        // Keep the last qualified port during a locked cycle only while plugged.
++        // R156: an unknown sample cannot authorize a new connection.
+         // A qualified non-data edge survives a replug between two worker ticks.
+         const uint32_t prev = __atomic_load_n(&dby_usb_cable_sample, __ATOMIC_RELAXED);
+         uint32_t epoch = prev & ~15u;
+         uint32_t last = (prev >> 2) & 3u;
+-        if (!cable && has(s, kFieldPlug) && s.plug == 1 && iclLocked && s.apsd < 0 && last == 2)
+-            cable = last;
+         if (cable && cable != last) {
+             if (last == 2) epoch += 16u;
+             last = cable;

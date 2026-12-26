@@ -1,0 +1,15 @@
+--- a/package/DbyWifiSupplicant.c
++++ b/package/DbyWifiSupplicant.c
+@@ -752,7 +752,11 @@
+            S.mac[0], S.mac[1], S.mac[2], S.mac[3], S.mac[4], S.mac[5], S.radio_on ? 1u : 0u);
+     if (!S.initial_scan_sent && S.radio_on) {
+       S.initial_scan_sent = true;
+-      send_scan(NULL, 0, 0);
++      /* Never start a background scan over a JOIN that beat INFO. */
++      if (S.state == SUP_IDLE)
++        send_scan(NULL, 0, 0);
++      else
++        lx_log(6, "dby-sup: R169 skipped initial scan state=%d", (int)S.state);
+     }
+     return;
+   }

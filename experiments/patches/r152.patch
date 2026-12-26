@@ -1,0 +1,45 @@
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -413,6 +413,8 @@
+     snprintf(row,sizeof row,"[R129 CFG] calls=%u done=%u rc=%x ctl=%u ifc=%u mux=%u sample=%u configdSeen=%u lockdownSeen=%u passes=%u",
+              u[22],u[24],u[23],u[25],u[26],u[27],u[28],u[29],u[30],u[31]);
+     at=put(out,at,cap,row,sizeof row);
++    snprintf(row,sizeof row,"[R152 MUX] set=%u type=%u configurator=%u sample=%u",u[40],u[41],u[42],u[28]);
++    at=put(out,at,cap,row,sizeof row);
+     extern volatile uint32_t dby_config_maps[5];
+     snprintf(row,sizeof row,"[R129 MAP] files=%u named=%u plugin=%u ok=%u exec=%u",
+              dby_config_maps[0],dby_config_maps[1],dby_config_maps[2],dby_config_maps[3],dby_config_maps[4]);
+--- a/experiments/usb/QcomDwc3Sm8250.cpp
++++ b/experiments/usb/QcomDwc3Sm8250.cpp
+@@ -3,6 +3,7 @@
+ // DBY-W09 R122: firmware-qualified USB2 only. No MUIC, QMP, rail or clock programming.
+ #include "OriginalUsbXdciABI.h"
+ #include <IOKit/IOLib.h>
++#include <libkern/c++/OSString.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -220,7 +221,9 @@
+         nub->setDeviceMemory(ranges);
+         nub->setName("usb-drd0");
+         nub->setProperty("bus-number", zero);
+-        nub->setProperty("configuration-string", (void *)"standardMuxOnly", 16);
++        // 21H461 IOUSBDeviceFamily Configuration-standardBringup, AppleUSBMux only.
++        static const char config[] = "standardBringup";
++        dby_dwc3_stats[40] = nub->setProperty("configuration-string", (void *)config, sizeof(config)) ? 1u : 0u;
+         // snps,dis-u1-entry-quirk, snps,dis-u2-entry-quirk.
+         nub->setProperty("u1-init-disable", true);
+         nub->setProperty("u2-init-disable", true);
+@@ -269,6 +272,12 @@
+             dby_dwc3_stats[25]=serviceCount("IOUSBDeviceController");
+             dby_dwc3_stats[26]=serviceCount("IOUSBDeviceInterface");
+             dby_dwc3_stats[27]=serviceCount("AppleUSBDeviceMux");
++            OSObject *obj = controller->copyProperty("ConfigurationType");
++            OSString *kind = OSDynamicCast(OSString, obj);
++            // 0 missing, 1 non-string, 2 different string, 3 exact string.
++            dby_dwc3_stats[41] = !obj ? 0u : !kind ? 1u : kind->isEqualTo(config) ? 3u : 2u;
++            OSSafeReleaseNULL(obj);
++            dby_dwc3_stats[42] = serviceCount("IOUSBDeviceConfigurator");
+             dby_dwc3_stats[28]=sample;
+         }
+     } while (false);

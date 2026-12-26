@@ -1,0 +1,102 @@
+--- a/drivers/ShengHidInput/NativeHidInput.cpp
++++ b/drivers/ShengHidInput/NativeHidInput.cpp
+@@ -254,6 +254,7 @@
+     }
+     uint32_t lastSeq=0;
+     bool touchAllocWarned=false;
++    unsigned pendingLifts=0; // bits index prevIds, not wire identifiers
+     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
+     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
+@@ -284,6 +285,50 @@
+         __asm__ volatile("dmb ish":::"memory");
+         if(native_touch_seq!=before)return;      // torn read: retry on the next tick
+         self->lastSeq=before;
++        // R167: a failed allocation can span a lift and the reuse of its ID.
++        // If that happens, submit the missing boundary before the newer frame.
++        // Carry all continuously held IDs at their last reported coordinates.
++        if(self->pendingLifts) {
++            bool reused=false;
++            for(unsigned j=0;j<TOUCH_FINGERS;++j) {
++                if(self->prevIds[j]<0)continue;
++                bool present=false;
++                for(unsigned i=0;i<count && !present;++i)
++                    present=(ids[i]&0xff)==(self->prevIds[j]&0xff);
++                if(!present)self->pendingLifts|=1u<<j;
++                else if(self->pendingLifts&(1u<<j))reused=true;
++            }
++            if(reused) {
++                unsigned char boundary[1+TOUCH_FINGERS*6+1]={3};
++                unsigned n=0;
++                for(unsigned j=0;j<TOUCH_FINGERS;++j) {
++                    if(self->prevIds[j]<0)continue;
++                    unsigned char *f=boundary+1+6*n++;
++                    f[0]=(self->pendingLifts&(1u<<j))?2:3;
++                    f[1]=(unsigned char)self->prevIds[j];
++                    f[2]=(unsigned char)self->prevX[j];f[3]=(unsigned char)(self->prevX[j]>>8);
++                    f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
++                }
++                boundary[1+TOUCH_FINGERS*6]=(unsigned char)n;
++                IOBufferMemoryDescriptor *prior=IOBufferMemoryDescriptor::withBytes(boundary,sizeof(boundary),kIODirectionNone);
++                if(!prior) {
++                    native_hid_input_observed(6,kIOReturnNoMemory);
++                    native_touch_hid_reports=native_touch_hid_reports+1;
++                    return;
++                }
++                for(unsigned j=0;j<TOUCH_FINGERS;++j) {
++                    if(!(self->pendingLifts&(1u<<j)))continue;
++                    self->prevIds[j]=-1;
++                    edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
++                }
++                self->pendingLifts=0;
++                IOReturn recovered=self->submitReport(prior);
++                OSSafeReleaseNULL(prior);
++                native_hid_input_observed(6,recovered);
++                native_touch_hid_reports=native_touch_hid_reports+1;
++                if(self->lastSeq!=before || native_touch_seq!=before)return;
++            }
++        }
+         // Sizes follow the axis maxima of the touch core: 30480 long, 20320 short, mapped to the same 0..32767 range.
+         unsigned char report[1+TOUCH_FINGERS*6+1]={3};
+         unsigned slot=0;
+@@ -297,6 +342,7 @@
+         const unsigned downCount=slot;
+         if(downCount>=2)edge::native_touch_hid_multi[0]=edge::native_touch_hid_multi[0]+1;
+         if(downCount>edge::native_touch_hid_multi[1])edge::native_touch_hid_multi[1]=downCount;
++        unsigned lifted=0;
+         // Identifiers that were down and are gone: tip up at the last known position. They are matched by identifier, not by slot:
+         // the producer packs its fingers, so when one lifts the others move down a slot and a slot match would lift a finger still
+         // down and leave the lifted one stuck.
+@@ -306,6 +352,7 @@
+             bool kept=false;
+             for(unsigned i=0;i<downCount && !kept;++i)kept=(ids[i]&0xff)==(id&0xff);
+             if(kept || slot>=TOUCH_FINGERS)continue;
++            lifted|=1u<<j;
+             unsigned char *f=report+1+slot*6;
+             f[0]=2;f[1]=(unsigned char)(id&0xff);   // tip up, valid
+             f[2]=(unsigned char)self->prevX[j];f[3]=(unsigned char)(self->prevX[j]>>8);
+@@ -318,6 +365,7 @@
+         // R166: withBytes failure means no report could have reached HID.
+         // Preserve the last submitted set for the next published snapshot.
+         if(!buffer) {
++            self->pendingLifts|=lifted;
+             native_hid_input_observed(6,kIOReturnNoMemory);
+             native_touch_hid_reports=native_touch_hid_reports+1;
+             if(!self->touchAllocWarned) {
+@@ -326,6 +374,7 @@
+             }
+             return;
+         }
++        self->pendingLifts=0;
+         // Once submitted the delivery status can be ambiguous. Commit before
+         // calling into the family, as before, so reentry sees the new set.
+         for(unsigned j=0;j<TOUCH_FINGERS;++j) {
+@@ -411,7 +460,7 @@
+             memcpy(combined,touchDescriptor,sizeof(touchDescriptor));
+             memcpy(combined+sizeof(touchDescriptor),descriptor,sizeof(descriptor));
+             size=sizeof(combined);
+-            IOLog("NativeHidInput: R118 FIFO touch+consumer no-keyboard bytes=%u R166 lift\n",(unsigned)size);
++            IOLog("NativeHidInput: R118 FIFO touch+consumer no-keyboard bytes=%u R167 lift\n",(unsigned)size);
+         } else {size=sizeof(descriptor);memcpy(combined,descriptor,size);}
+         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
+         return *out?kIOReturnSuccess:kIOReturnNoMemory;

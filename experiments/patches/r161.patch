@@ -1,0 +1,105 @@
+--- a/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
++++ b/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+@@ -184,6 +184,12 @@
+     // every wait on it busy), so more than one can be pending.
+     const OriginalLegacySwapRequest *validated[8]={};
+     uint64_t acceptedAt[8]={};
++    uint64_t enteredAt[8]={};
++    uint64_t entryFor(const OriginalLegacySwapRequest *request,uint64_t accepted) const {
++        if(request && accepted)for(unsigned i=0;i<8;++i)
++            if(validated[i]==request && acceptedAt[i]==accepted)return enteredAt[i];
++        return 0;
++    }
+     uint64_t acceptedFor(const OriginalLegacySwapRequest *request) const {
+         for(unsigned i=0;i<8;++i)
+             if(validated[i]==request)return acceptedAt[i];
+@@ -195,12 +201,13 @@
+         return false;
+     }
+     void removeValidated(const OriginalLegacySwapRequest *request) {for(auto &entry: validated)if(entry==request)entry=nullptr;}
+-    void addValidated(const OriginalLegacySwapRequest *request) {
++    void addValidated(const OriginalLegacySwapRequest *request,uint64_t entered) {
+         if(isValidated(request))return;
+         unsigned slot=0;
+         for(unsigned i=0;i<8;++i) {
+             if(!validated[i]) {slot=i;break;}
+         }
++        enteredAt[slot]=entered;
+         acceptedAt[slot]=mach_absolute_time();
+         validated[slot]=request;
+     }
+@@ -258,6 +265,35 @@
+         uint32_t matched=0,missing=0,gaps=0,serial=0;
+         uint32_t total=0,producer=0,queue=0,fence=0,latch=0,quiet=0,queued=0,timeout=0;
+     } tail;
++    // R161. Clip both intervals at the previous latch. Keep idle-inclusive gaps separate.
++    struct ValidationTiming {
++        uint32_t active=0,invalid=0,gaps=0;
++        uint64_t beforeUs=0,insideUs=0;
++        uint32_t peakSerial=0,peakBefore=0,peakInside=0,peakTotal=0;
++        uint32_t gapSerial=0,gapQuiet=0;
++        uint64_t gapUs=0,gapBefore=0,gapInside=0;
++        void record(uint64_t last,uint64_t entry,uint64_t accept,uint64_t check,
++                    uint64_t total,uint32_t serial,bool quiet) {
++            if(!entry || entry>accept || accept>check || last>check){++invalid;return;}
++            const uint64_t start=entry>last?entry:last;
++            uint64_t before=0,inside=0;
++            absolutetime_to_nanoseconds(start-last,&before);
++            if(accept>start)absolutetime_to_nanoseconds(accept-start,&inside);
++            if(total>50000000ull) {
++                ++gaps;
++                if(!gapSerial || total/1000>gapUs) {
++                    gapSerial=serial;gapQuiet=quiet;gapUs=total/1000;
++                    gapBefore=before/1000;gapInside=inside/1000;
++                }
++                return;
++            }
++            ++active;beforeUs+=before/1000;insideUs+=inside/1000;
++            if(!peakSerial || total/1000>peakTotal) {
++                peakSerial=serial;peakTotal=uint32_t(total/1000);
++                peakBefore=uint32_t(before/1000);peakInside=uint32_t(inside/1000);
++            }
++        }
++    } validationTiming;
+     void sampleLatch(const OriginalLegacySwapRequest *request,uint32_t serial,bool timedOut) {
+         const uint64_t now=mach_absolute_time();
+         const uint32_t touch=&native_touch_hid_reports ? native_touch_hid_reports : 0;
+@@ -274,6 +310,8 @@
+             absolutetime_to_nanoseconds(firstCheck-lastLatch,&before);
+             absolutetime_to_nanoseconds(now-latchStart,&latch);
+             if(touch!=lastTouchReports) {
++                validationTiming.record(lastLatch,entryFor(request,firstAccept),firstAccept,
++                                        firstCheck,total,serial,quiet);
+                 if(total>50000000ull)++tail.gaps;
+                 else if(!request || !firstAccept || firstAccept>firstCheck || acceptedFor(request)!=firstAccept)
+                     ++tail.missing;
+@@ -347,6 +385,12 @@
+             kprintf("[touch tail] n=%u matched=%u missing=%u gaps=%u serial=%u us=%u/%u/%u/%u/%u quiet=%u queued=%u timeout=%u\n",
+                 count,tail.matched,tail.missing,tail.gaps,tail.serial,tail.total,tail.producer,
+                 tail.queue,tail.fence,tail.latch,tail.quiet,tail.queued,tail.timeout);
++            const ValidationTiming &v=validationTiming;
++            kprintf("[R161 validation] n=%u active=%u invalid=%u gaps=%u sums=%llu/%llu peak=%u/%u/%u/%u gap=%u/%llu/%llu/%llu/%u\n",
++                count,v.active,v.invalid,v.gaps,(unsigned long long)v.beforeUs,(unsigned long long)v.insideUs,
++                v.peakSerial,v.peakTotal,v.peakBefore,v.peakInside,v.gapSerial,(unsigned long long)v.gapUs,
++                (unsigned long long)v.gapBefore,(unsigned long long)v.gapInside,v.gapQuiet);
++            validationTiming={};
+             tail={};
+             swapTiming={};
+             window={};
+@@ -1154,6 +1198,7 @@
+         return kIOReturnUnsupported;
+     }
+     bool validateSwap(const OriginalLegacySwapRequest *request) override {
++        const uint64_t entered=mach_absolute_time();
+         // Qualified original request fields are packed; use memcpy for each
+         // access. Accept only one full-frame, untransformed, nonplanar BGRA
+         // surface with real original backing memory. No generic capability
+@@ -1206,7 +1251,7 @@
+                 reason=5;accepted=true;
+             }
+         }
+-        if(accepted)addValidated(request);else removeValidated(request);
++        if(accepted)addValidated(request,entered);else removeValidated(request);
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+     }
+     // The original slot-188 caller passes a uint32_t output and consumes an

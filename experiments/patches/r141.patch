@@ -1,0 +1,10 @@
+--- a/board.toml
++++ b/board.toml
+@@ -992,6 +992,7 @@
+ artwork-display-gamut = "sRGB"
+ 
+ [adt.product.u32]
++artwork-device-subtype = 2160
+ thin-bezel = 1
+ 
+ # /product/camera 的 flash：手电筒开关的原生判据。docs/guide/mobilegestalt.md:14-32 把 /product 的属性列为构建期 ADT

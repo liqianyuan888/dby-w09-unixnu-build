@@ -1,0 +1,10 @@
+--- a/board.toml
++++ b/board.toml
+@@ -914,6 +914,7 @@
+ ]
+ # R60 single-variable test: 4 OS-profile text_fixups + 8 21H461-srgb-bgra8-1 fixups from ref-gts7xlwifi/board.toml:198-211
+ text_fixups = [
++  "dyld_shared_cache_arm64.03,36cb13c,a1834f94,79894f94",
+   "dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9",
+   "dyld_shared_cache_arm64.13,1b05bec,44008052,24008052",
+   "dyld_shared_cache_arm64.13,1b05b08,44008052,24008052",

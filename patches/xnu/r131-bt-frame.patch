@@ -1,0 +1,39 @@
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -855,6 +855,20 @@
+ 	return task->donates_own_pages;
+ }
+ 
++unsigned int dby_bt_frame_offset(task_t task, uintptr_t frame);
++unsigned int
++dby_bt_frame_offset(task_t task, uintptr_t frame)
++{
++	task_lock(task);
++	mach_vm_address_t base = task->mach_header_vm_address;
++	task_unlock(task);
++	/* 21H461 staged bluetoothd __TEXT size. Never output absolute addresses. */
++	if (base && frame >= base && frame - base < 0x8cc000ULL) {
++		return (unsigned int)(frame - base);
++	}
++	return 0xffffffffu;
++}
++
+ void
+ task_set_mach_header_address(
+ 	task_t task,
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1998,6 +1998,13 @@
+ 		struct backtrace_user_info btinfo = BTUINFO_INIT;
+ 		unsigned int frame_count = backtrace_user(bt, 2, NULL, &btinfo);
+ 		int bt_err = btinfo.btui_error;
++		if (p == current_proc() && strcmp(p->p_comm, "bluetoothd") == 0) {
++			extern unsigned int dby_bt_frame_offset(task_t, uintptr_t);
++			printf("[R131 BTFRAME] pid=%d err=%d n=%u f0=%x f1=%x\n",
++			    proc_getpid(p), bt_err, frame_count,
++			    frame_count >= 1 ? dby_bt_frame_offset(task, bt[0]) : 0xffffffffu,
++			    frame_count >= 2 ? dby_bt_frame_offset(task, bt[1]) : 0xffffffffu);
++		}
+ 		if (bt_err == 0 && frame_count >= 1) {
+ 			/*
+ 			 * First check at the page containing the current PC.

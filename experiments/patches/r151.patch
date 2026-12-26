@@ -1,0 +1,151 @@
+--- a/patches/xnu/series
++++ b/patches/xnu/series
+@@ -39,3 +39,4 @@
+ r117-encoder-observe.patch
+ r130-bt-exit.patch
+ r131-bt-frame.patch
++r151-layout.patch
+--- a/package/BootProcessProbe.c
++++ b/package/BootProcessProbe.c
+@@ -193,6 +193,16 @@
+  if(boot_ui_trace_publish)boot_ui_trace_publish();
+  ++capture_passes;
+  report_input_life(capture_passes);
++ // Cumulative layout file stage masks only. No paths, text, credentials or file buffers.
++ extern unsigned dby_layout_mask[7];
++ static unsigned last[7];
++ unsigned seen[7];
++ for(unsigned k=0;k<7;k++)seen[k]=__atomic_load_n(&dby_layout_mask[k],__ATOMIC_RELAXED);
++ if(capture_passes==1 || memcmp(last,seen,sizeof(last)) || (!(capture_passes%30) && life[1].pid)) {
++  kprintf("[R151 layout] pass=%u lookup=%x/%x open=%x read=%x/%x map=%x/%x\n",capture_passes,
++      seen[0],seen[1],seen[2],seen[3],seen[4],seen[5],seen[6]);
++  memcpy(last,seen,sizeof(last));
++ }
+  if(!__atomic_exchange_n(&publish_lock,1,__ATOMIC_ACQUIRE)) {
+   memcpy(published_rows,capture_rows,sizeof(published_rows));
+   published_passes=capture_passes;published_seen=capture_seen;
+--- /dev/null
++++ b/patches/xnu/r151-layout.patch
+@@ -0,0 +1,122 @@
++--- a/bsd/vfs/vfs_lookup.c
+++++ b/bsd/vfs/vfs_lookup.c
++@@ -203,9 +203,43 @@
++  *		lookup: ???
++  *		VNOP_READLINK:???
++  */
+++static unsigned
+++dby_layout_bit(proc_t p, const char *path, size_t len)
+++{
+++	if (!p || !path || len < sizeof("KBLayouts_iPad.dat") || path[len-1] || path[len-2] != 't') return 0;
+++	unsigned kind;
+++#define DBY_SUFFIX(s) (len >= sizeof(s) && (len == sizeof(s) || path[len-sizeof(s)-1] == '/') && !memcmp(path+len-sizeof(s),s,sizeof(s)))
+++	if (DBY_SUFFIX("KBLayouts_iPad.dat")) kind = 0;
+++	else if (DBY_SUFFIX("KBLayouts_Dynamic.dat")) kind = 1;
+++	else if (DBY_SUFFIX("KBLayouts_iPhone.dat")) kind = 2;
+++	else if (DBY_SUFFIX("KBLayouts_iPod.dat")) kind = 3;
+++	else return 0;
+++#undef DBY_SUFFIX
+++	const char *name = p->p_comm;
+++	unsigned role = !strcmp(name,"InputUI") ? 0 : !strcmp(name,"kbd") ? 1 :
+++	    (!strcmp(name,"Preferences") || !strcmp(name,"MobileSafari")) ? 2 : 3;
+++	return 1u << (4*role + kind);
+++}
+++
+++unsigned dby_layout_mask[7];
+++unsigned dby_layout_vnode(proc_t, vnode_t);
+++unsigned
+++dby_layout_vnode(proc_t p, vnode_t vp)
+++{
+++	if (!p || !vp) return 0;
+++	const char *n = p->p_comm;
+++	if (strcmp(n, "InputUI") && strcmp(n, "kbd") && strcmp(n, "Preferences") && strcmp(n, "MobileSafari")) return 0;
+++	const char *leaf = vnode_getname(vp);
+++	if (!leaf) return 0;
+++	unsigned bit = dby_layout_bit(p, leaf, strlen(leaf)+1);
+++	vnode_putname(leaf);
+++	return bit;
+++}
+++
++ int
++ namei(struct nameidata *ndp)
++ {
+++	unsigned dby_bit = 0;
++ 	struct vnode *dp;       /* the directory we are searching */
++ 	struct vnode *usedvp = ndp->ni_dvp;  /* store pointer to vp in case we must loop due to
++ 	                                      *                                          heavy vnode pressure */
++@@ -271,6 +305,7 @@
++ 	}
++ 
++ vnode_recycled:
+++	dby_bit = 0;
++ 
++ 	/*
++ 	 * Get a buffer for the name to be translated, and copy the
++@@ -301,6 +336,7 @@
++ 		goto error_out;
++ 	}
++ 	assert(bytes_copied <= MAXPATHLEN);
+++	dby_bit = dby_layout_bit(p, cnp->cn_pnbuf, bytes_copied);
++ 	ndp->ni_pathlen = (u_int)bytes_copied;
++ 	bytes_copied = 0;
++ 
++@@ -531,6 +567,7 @@
++ 				}
++ 			}
++ 
+++			if (dby_bit) __atomic_fetch_or(&dby_layout_mask[0], dby_bit, __ATOMIC_RELAXED);
++ 			return 0;
++ 		}
++ 
++@@ -638,6 +675,7 @@
++ 	}
++ 
++ 
+++	if (dby_bit) __atomic_fetch_or(&dby_layout_mask[1], dby_bit, __ATOMIC_RELAXED);
++ 	return error;
++ }
++ 
++--- a/bsd/vfs/vfs_vnops.c
+++++ b/bsd/vfs/vfs_vnops.c
++@@ -701,6 +701,12 @@
++ 		fmode &= ~O_TRUNC;
++ 	}
++ 
+++	{
+++		extern unsigned dby_layout_mask[7];
+++		extern unsigned dby_layout_vnode(proc_t, vnode_t);
+++		unsigned bit = dby_layout_vnode(vfs_context_proc(ctx), vp);
+++		if (bit) __atomic_fetch_or(&dby_layout_mask[2], bit, __ATOMIC_RELAXED);
+++	}
++ 	*fmodep = fmode;
++ 	return 0;
++ 
++@@ -1195,6 +1201,13 @@
++ 		offset_locked = false;
++ 	}
++ 
+++	if (error || read_len > uio_resid(uio))
+++	{
+++		extern unsigned dby_layout_mask[7];
+++		extern unsigned dby_layout_vnode(proc_t, vnode_t);
+++		unsigned bit = dby_layout_vnode(vfs_context_proc(ctx), vp);
+++		if (bit) __atomic_fetch_or(&dby_layout_mask[error ? 4 : 3], bit, __ATOMIC_RELAXED);
+++	}
++ 	vnode_put(vp);
++ 	return error;
++ }
++--- a/bsd/kern/kern_mman.c
+++++ b/bsd/kern/kern_mman.c
++@@ -937,6 +937,12 @@
++ 	}
++ 
++ 	if (!mapanon) {
+++		{
+++			extern unsigned dby_layout_mask[7];
+++			extern unsigned dby_layout_vnode(proc_t, vnode_t);
+++			unsigned bit = dby_layout_vnode(p, vp);
+++			if (bit) __atomic_fetch_or(&dby_layout_mask[result == KERN_SUCCESS ? 5 : 6], bit, __ATOMIC_RELAXED);
+++		}
++ 		(void)vnode_put(vp);
++ 	}
++ 

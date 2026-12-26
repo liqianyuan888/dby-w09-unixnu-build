@@ -1,0 +1,90 @@
+--- a/package/DbyBluetooth.cpp
++++ b/package/DbyBluetooth.cpp
+@@ -240,7 +240,40 @@
+ };
+ static CreateObserver createObserver;
+ // Observe only accepted H4 fragments. Do not store ACL handles, values or keys.
++// R155: complete accepted H4 commands and controller IO-capability events.
++// One qbt worker. Only allowlisted protocol fields with fixed lengths are
++// classified. No raw addresses, handles, key bytes, passcodes or ACL content.
++static unsigned bondLogs;
++static bool bondGap;
++static void bondTrace(unsigned rx, unsigned code, unsigned option) {
++    if (bondLogs >= 64) return;
++    const unsigned calls = __atomic_load_n(&dby_aks_outcomes[3], __ATOMIC_RELAXED);
++    const unsigned failures = __atomic_load_n(&dby_aks_outcomes[4], __ATOMIC_RELAXED);
++    logf("[R155 BOND] seq=%u rx=%u code=%x opt=%u wrap=%u,%u",
++         ++bondLogs, rx, code, option, calls, failures);
++}
++static void bondCommand(unsigned code, unsigned length, const uint8_t *last) {
++    if (bondGap || bondLogs >= 64) return;
++    unsigned option = 256; // absent or outside the defined enum
++    switch (code) {
++    case 0x0411: if (length != 2) return; break;
++    case 0x0406: if (length != 3) return; break;
++    case 0x040b: if (length != 22) return; break;
++    case 0x040c: if (length != 6) return; break;
++    case 0x0413:
++        if (length != 3) return;
++        if (*last <= 1) option = *last;
++        break;
++    case 0x042b:
++        if (length != 9) return;
++        if (*last <= 5) option = *last;
++        break;
++    default: return;
++    }
++    bondTrace(0, code, option);
++}
+ struct ProfileTrace {
++    unsigned command;
+     unsigned type, used, need, left, offset, cid, op, plen, pb;
+     unsigned logs, notifications, acl, att, smp;
+     bool stopped;
+@@ -262,6 +295,8 @@
+                 need = type == 4 ? 2u : (type == 1 || type == 3 ? 3u : 4u);
+             } else if (used < need) {
+                 const unsigned b = *p++; --n;
++                if (type == 1 && !used) command = b;
++                if (type == 1 && used == 1) command |= b << 8;
+                 if (type == 2 && used == 1) pb = (b >> 4) & 3;
+                 if (need == 4 && used == 2) left = b;
+                 if (++used != need) continue;
+@@ -292,6 +327,8 @@
+                         else if (cid == 4 && op == 1 && at == 8 && plen == 5) report(rx, p[i]);
+                     }
+                 }
++                if (!rx && type == 1 && take && take == left)
++                    bondCommand(command, offset + take, p + take - 1);
+                 offset += take; left -= take; p += take; n -= take;
+                 if (!left) type = 0;
+             }
+@@ -320,6 +357,8 @@
+     const uint8_t *v = p + 3;
+     const unsigned len = p[2];
+     if (!len) return;
++    if (event == 0x32 && len == 9) bondTrace(1, event, v[8] <= 5 ? unsigned(v[8]) : 256u);
++    if (event == 0x18 && len == 23) bondTrace(1, event, 256u);
+     securityTrace(event, v, len);
+     unsigned op = 0, sub = 0, status = 0, reason = 0;
+     switch (event) {
+@@ -767,6 +806,7 @@
+                     gBt.service = active;
+                     createObserver.reset();
+                     profileTx.reset(); profileRx.reset();
++                    bondGap = false;
+                     randomPending = false;
+                     logf("uart.sk %s (act=%u,%u,%u,%u)", active ? "connected" : "closed",
+                          (unsigned)qbt_transport_activity[0], (unsigned)qbt_transport_activity[1],
+@@ -778,7 +818,10 @@
+                 if (room > sizeof(tx)) room = sizeof(tx);
+                 if (room) {
+                     const uint32_t n = qbt_transport_tx_take(tx, uint32_t(room));
+-                    if (n && qbt_transmit(gBt.core, tx, n)) logf("uart.sk tx %u dropped", n);
++                    if (n && qbt_transmit(gBt.core, tx, n)) {
++                        bondGap = true;
++                        logf("uart.sk tx %u dropped", n);
++                    }
+                     else if (n) { createObserver.feed(tx, n); profileTx.feed(0, tx, n); }
+                 }
+                 qbt_step(gBt.core);

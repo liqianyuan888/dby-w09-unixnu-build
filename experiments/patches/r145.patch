@@ -1,0 +1,10 @@
+--- a/board.toml
++++ b/board.toml
+@@ -349,6 +349,7 @@
+ skip_setup_tool = "scripts/seed-data-skip-setup.py"
+ panic_screen = true
+ kernel_args = [
++  "sheng-log-replay=1",
+   # 命名规范（2026-11-06）：本板新增的 kernel_arg 一律用 dby-<缩写>，不带
+   # sheng- / offline- 这类来自其他板或框架的长前缀。预算上限 1000 字节
+   # （payload.py:35），硬顶是 DarwinBoot.c:542 的 1024 字节命令行缓冲。

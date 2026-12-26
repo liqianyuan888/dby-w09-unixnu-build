@@ -1,0 +1,33 @@
+--- a/package/HidInputProbe.cpp
++++ b/package/HidInputProbe.cpp
+@@ -331,6 +331,21 @@
+     kprintf("[R143 mouse] parsed=%u catalogue=%u usage=1/2\n",entries?1u:0u,ok?1u:0u);
+     OSSafeReleaseNULL(raw);
+ }
++// First IOService provider only. Boot-local identifiers, never a report or a device address.
++static void dbyHidLink(IORegistryEntry *e,const char *base,unsigned pass) {
++    IORegistryEntry *parent=e->copyParentEntry(gIOServicePlane);
++    OSObject *raw=e->copyProperty("Transport");
++    OSString *transport=OSDynamicCast(OSString,raw);
++    unsigned bus=!transport?0u:transport->isEqualTo("Bluetooth")?1u:
++        (transport->isEqualTo("Bluetooth LE")||transport->isEqualTo("BluetoothLE"))?2u:3u;
++    IOService *service=OSDynamicCast(IOService,e);
++    unsigned active=service?(service->isInactive()?0u:1u):2u;
++    unsigned long long id=e->getRegistryEntryID(),up=parent?parent->getRegistryEntryID():0;
++    OSSafeReleaseNULL(raw);
++    OSSafeReleaseNULL(parent);
++    kprintf("[R160 link] pass=%u base=%s class=%s id=%llx up=%llx bus=%u active=%u\n",
++        pass,base,e->getMetaClass()->getClassName(),id,up,bus,active);
++}
+ static void dbyListHidServices() {
+     dbyInstallMouseMatch();
+     for(unsigned pass=1;pass<=32;pass++) {
+@@ -346,7 +361,7 @@
+                 ++n;
+                 IORegistryEntry *e=OSDynamicCast(IORegistryEntry,obj);
+                 if(!e)continue;
+-                kprintf("[R142 hid] pass=%u base=%s class=%s\n",pass,classes[c],e->getMetaClass()->getClassName());
++                dbyHidLink(e,classes[c],pass);
+                 dbyHidReadback(e,classes[c],pass);
+             }
+             kprintf("[R142 list] pass=%u base=%s iterator=%u count=%u capped=%u\n",

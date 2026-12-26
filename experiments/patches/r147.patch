@@ -1,0 +1,40 @@
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -413,6 +413,8 @@
+     snprintf(row,sizeof row,"[R129 CFG] calls=%u done=%u rc=%x ctl=%u ifc=%u mux=%u sample=%u configdSeen=%u lockdownSeen=%u passes=%u",
+              u[22],u[24],u[23],u[25],u[26],u[27],u[28],u[29],u[30],u[31]);
+     at=put(out,at,cap,row,sizeof row);
++    snprintf(row,sizeof row,"[R147 CABLE] published=%u readback=%u",u[44]?1u:0u,u[44]==2?1u:0u);
++    at=put(out,at,cap,row,sizeof row);
+     extern volatile uint32_t dby_config_maps[5];
+     snprintf(row,sizeof row,"[R129 MAP] files=%u named=%u plugin=%u ok=%u exec=%u",
+              dby_config_maps[0],dby_config_maps[1],dby_config_maps[2],dby_config_maps[3],dby_config_maps[4]);
+--- a/experiments/usb/QcomDwc3Sm8250.cpp
++++ b/experiments/usb/QcomDwc3Sm8250.cpp
+@@ -3,6 +3,7 @@
+ // DBY-W09 R122: firmware-qualified USB2 only. No MUIC, QMP, rail or clock programming.
+ #include "OriginalUsbXdciABI.h"
+ #include <IOKit/IOLib.h>
++#include <libkern/c++/OSString.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -248,8 +249,16 @@
+         dby_dwc3_stats[38] = controller->getState();
+         if (controller->isInactive()) {stage(-17); return;}
+         // A USB host on the cable: lockdownd's launch event, then the family goes on the bus once configd's description arrives.
+-        IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
+-        dby_dwc3_stats[44] = 1;
++        // 21H461 com.apple.lockdown.USBHost watches IOResources. publishResource
++        // triggers matching for already registered listeners (IOService.cpp:4986-4993).
++        // Dedicated worker only. Readback confirms the value, not listener delivery.
++        OSString *role = OSString::withCString("USBHost");
++        if (!role) {stage(-18); return;}
++        IOService::publishResource("AppleUSBCableType", role);
++        OSObject *seen = IOService::getResourceService()->copyProperty("AppleUSBCableType");
++        dby_dwc3_stats[44] = seen && role->isEqualTo(seen) ? 2u : 1u;
++        OSSafeReleaseNULL(seen);
++        OSSafeReleaseNULL(role);
+         // R125: requestPowerState returns before queuing when PM is not initialized.
+         // Retry only this case on the dedicated worker, never an accepted request.
+         IOReturn rc = controller->cable(true);

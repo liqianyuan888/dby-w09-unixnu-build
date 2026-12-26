@@ -1,0 +1,41 @@
+--- a/package/HidInputProbe.cpp
++++ b/package/HidInputProbe.cpp
+@@ -2,6 +2,8 @@
+ // Default-off original HID observation; a separate explicit gate starts an
+ // owned offline input source. No entitlement or original provider is replaced.
+ #include <IOKit/IOService.h>
++#include <IOKit/IOCatalogue.h>
++#include <libkern/c++/OSUnserialize.h>
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSMetaClass.h>
+ #include <libkern/c++/OSSymbol.h>
+@@ -308,7 +310,29 @@
+ }
+ 
+ // R120: sample published HID services on the existing match worker, outside the input loop.
++// dk=0 on 21H461. Mirror the donor game-controller match with only
++// Generic Desktop / Mouse. Never broaden to all interfaces or Consumer.
++static void dbyInstallMouseMatch() {
++    const char xml[] =
++        "<array><dict>"
++        "<key>CFBundleIdentifier</key><string>com.apple.iokit.IOHIDFamily</string>"
++        "<key>IOProviderClass</key><string>IOHIDInterface</string>"
++        "<key>IOClass</key><string>IOHIDEventDriver</string>"
++        "<key>HIDDefaultBehavior</key><string></string>"
++        "<key>IOMatchDefer</key><true/>"
++        "<key>DeviceUsagePairs</key><array><dict>"
++        "<key>DeviceUsagePage</key><integer size=\"32\">1</integer>"
++        "<key>DeviceUsage</key><integer size=\"32\">2</integer>"
++        "</dict></array></dict></array>";
++    OSObject *raw = OSUnserializeXML(xml);
++    OSArray *entries = OSDynamicCast(OSArray, raw);
++    const bool ok = entries && entries->getCount()==1 && gIOCatalogue &&
++                    gIOCatalogue->addDrivers(entries, true);
++    kprintf("[R143 mouse] parsed=%u catalogue=%u usage=1/2\n",entries?1u:0u,ok?1u:0u);
++    OSSafeReleaseNULL(raw);
++}
+ static void dbyListHidServices() {
++    dbyInstallMouseMatch();
+     for(unsigned pass=1;pass<=32;pass++) {
+         IOSleep(pass==1?5000:15000);
+         const char *classes[]={"IOHIDEventService","IOHIDDevice","IOHIKeyboard","IOHIDUserDevice","IOHIDResource","IOHIDInterface"};

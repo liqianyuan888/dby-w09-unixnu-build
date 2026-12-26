@@ -1,0 +1,10 @@
+--- a/board.toml
++++ b/board.toml
+@@ -917,7 +917,6 @@
+   "dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9",
+   "dyld_shared_cache_arm64.13,1b05bec,44008052,24008052",
+   "dyld_shared_cache_arm64.13,1b05b08,44008052,24008052",
+-  "BTAudioHALPlugin,38bec,ffc300d1f44f01a9,000080d2c0035fd6",
+   "dyld_shared_cache_arm64.31,40c448,4001899ac2fc1736e7ffff17,4001899ae8ffff17e7ffff17",
+   "dyld_shared_cache_arm64.03,27cfe84,f39c35f060423839c0010034,f39c35f07f423839c0010034",
+   "dyld_shared_cache_arm64.03,27cfebc,e8079f1a68423839e80740f9,e8079f1a7f423839e80740f9",

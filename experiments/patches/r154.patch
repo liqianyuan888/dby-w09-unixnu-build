@@ -1,0 +1,87 @@
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -417,6 +417,9 @@
+     at=put(out,at,cap,row,sizeof row);
+     snprintf(row,sizeof row,"[R153 EDGE] port=%u hostprop=%u connect=%u disconnect=%u sent=%u",u[32],u[44],u[33],u[34],u[43]);
+     at=put(out,at,cap,row,sizeof row);
++    snprintf(row,sizeof row,"[R154 TRANSPORT] active=%u inactive=%u",
++             __atomic_load_n(&u[7],__ATOMIC_RELAXED),__atomic_load_n(&u[8],__ATOMIC_RELAXED));
++    at=put(out,at,cap,row,sizeof row);
+     extern volatile uint32_t dby_config_maps[5];
+     snprintf(row,sizeof row,"[R129 MAP] files=%u named=%u plugin=%u ok=%u exec=%u",
+              dby_config_maps[0],dby_config_maps[1],dby_config_maps[2],dby_config_maps[3],dby_config_maps[4]);
+--- a/experiments/usb/QcomDwc3Sm8250.cpp
++++ b/experiments/usb/QcomDwc3Sm8250.cpp
+@@ -102,6 +102,9 @@
+ bool QcomDwc3Nub::attached;
+ OSDefineMetaClassAndStructors(QcomDwc3Nub, IOService)
+ 
++// R154: private to the one controller. Zero until the worker has matched the mux.
++// Keep this outside the opaque ABI object. Only cableEdge and worker teardown write.
++static uint32_t transportToken;
+ class QcomDwc3Xdci : public AppleUSBXDCI {
+     OSDeclareDefaultStructors(QcomDwc3Xdci)
+     uint8_t *self() {return reinterpret_cast<uint8_t *>(this);}
+@@ -128,7 +131,15 @@
+     // False keeps the family's own configuration list: Apple's SoC class answers from its IOPort transport object, and this
+     // class has none (upstream: bNumConfigurations 0 and host resets otherwise).
+     bool XDCI_KEEP_CONFIGURATIONS() override {return false;}
+-    bool XDCI_TRANSPORT_ACTIVE() override {return true;}
++    // 21H461 slot 184 calls slot 255 even during startUSBStack. A true
++    // response there may dispatch slot 204 before the mux has registered.
++    bool XDCI_TRANSPORT_ACTIVE() override {
++        const uint32_t armed = __atomic_load_n(&transportToken, __ATOMIC_ACQUIRE);
++        const uint32_t now = __atomic_load_n(&dby_usb_cable_sample, __ATOMIC_ACQUIRE);
++        const bool active = (now & 3u) == 2u && armed == now;
++        __atomic_fetch_add(&dby_dwc3_stats[active ? 7 : 8], 1u, __ATOMIC_RELAXED);
++        return active;
++    }
+     IOReturn XDCI_POWER_ON() override {
+         dby_dwc3_stats[12] = dby_dwc3_stats[12] + 1;
+         if (!dby_usb_vbus(1)) return kIOReturnError;
+@@ -174,15 +185,25 @@
+     void XDCI_PERIODIC_OFF() override {}
+     // 21H461 T8011 cable handler 0x655aed8/0x655aee0 uses the family gates
+     // in slots 204/205. Never invoke goOnBus or the power hooks directly.
+-    bool cableEdge(bool connected) {
++    bool cableEdge(bool connected, uint32_t token) {
+         const IOOptionBits state = getState();
+         if ((state & kIOServiceInactiveState) || !(state & kIOServiceRegisteredState)) return false;
+         // start saves the command gate at +136. Slot 204 dereferences it unconditionally.
+         void *gate = nullptr;
+         __builtin_memcpy(&gate, self() + 136, sizeof(gate));
+         if (!gate) return false;
+-        if (connected) opaque204();
+-        else opaque205();
++        if (connected) {
++            if ((token & 3u) != 2u) return false;
++            __atomic_store_n(&transportToken, token, __ATOMIC_RELEASE);
++            if (__atomic_load_n(&dby_usb_cable_sample, __ATOMIC_ACQUIRE) != token) {
++                __atomic_store_n(&transportToken, 0u, __ATOMIC_RELEASE);
++                return false;
++            }
++            opaque204();
++        } else {
++            __atomic_store_n(&transportToken, 0u, __ATOMIC_RELEASE);
++            opaque205();
++        }
+         return true;
+     }
+ };
+@@ -296,6 +317,7 @@
+         for (;;) {
+             IOSleep(2000);
+             if (controller->isInactive()) {
++                __atomic_store_n(&transportToken, 0u, __ATOMIC_RELEASE);
+                 property.apply(false);
+                 OSSafeReleaseNULL(property.value);
+                 dby_dwc3_stats[44] = 0;
+@@ -335,7 +357,7 @@
+                 if (!dby_dwc3_stats[44] || mux == 0 || mux > 32) continue;
+                 if (__atomic_load_n(&dby_usb_cable_sample, __ATOMIC_ACQUIRE) != token) continue;
+             }
+-            if (!controller->cableEdge(host)) continue;
++            if (!controller->cableEdge(host, token)) continue;
+             connected = host;
+             sentEpoch = epoch;
+             const unsigned index = connected ? 33u : 34u;

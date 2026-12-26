@@ -1,0 +1,2724 @@
+--- a/board.toml
++++ b/board.toml
+@@ -242,6 +242,7 @@
+   # 里，只写 defconfig 的归档路径不够。
+   # 回退 = 删掉这一行 + defconfig 里那一个 -force_load 词。
+   "build-dby-pcie.py",
++  "build-qcom-dwc3.py",
+   # 相机被动半 + 阶段 2 阶梯：package/DbyCamera/ 三份源，产 build/dby-camera/libDbyCamera.a。
+   # defconfig 的 CONFIG_XNU_EXTRA_LD_ARCHIVES 里按普通归档路径列出；BootProgress.c 的 dby_camera_start()
+   # 是强引用，链接器一定会把整包拉进来，所以阶梯不再依赖任何启动参数开关。
+@@ -756,7 +757,7 @@
+   # 不用 SM8550 AudioProbe.cpp 读的 sheng-audio：那是另一台机器的硅，本板不编译它（上面 216-219 行的
+   # 命名规范同一规则）。字节预算：加这条前实测 48 个参数拼接 984 字节，加完 996/1000（payload.py:35）。
+   "dby-audio=2",
+-  "qcom-usb-debug=1",
++  "dby-usb=1",
+   # 2026-12-03 摘掉 sheng-gpu-metal=1（17 字符 + 1 个分隔符 = 18 B）：依据 notes/kernel-args-budget.md
+   # 的方案 A2，为 F1 的 dby-msi-enable=3（16 字符 + 1 个分隔符 = 17 B）腾空间。实测：删后 55 个参数 /
+   # 977 B，加回 dby-msi-enable=3 后 994/1000（门是 payload.py:35 的 1000 B 与本仓
+@@ -991,6 +992,9 @@
+ model = "huawei,dby_w09"
+ artwork-display-gamut = "sRGB"
+ 
++[kernel.prelink]
++roots = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux"]
++
+ [adt.product.u32]
+ artwork-device-subtype = 2160
+ thin-bezel = 1
+--- a/patches/xnu/series
++++ b/patches/xnu/series
+@@ -39,3 +39,4 @@
+ r117-encoder-observe.patch
+ r130-bt-exit.patch
+ r131-bt-frame.patch
++r129-usb-map.patch
+--- a/package/BootProcessProbe.c
++++ b/package/BootProcessProbe.c
+@@ -88,9 +88,12 @@
+   kprintf("[R119 input] pass=%u kbd=%d/%u InputUI=%d/%u\n",pass,life[0].pid,life[0].threads,life[1].pid,life[1].threads);
+  memcpy(previous_life,life,sizeof(life));
+ }
++extern volatile uint32_t dby_dwc3_stats[48];
+ static int selected(proc_t p,void *arg) {
+  (void)arg;
+  const char *name=proc_best_name(p);
++ if(!strcmp(name,"configd"))dby_dwc3_stats[29]=1;
++ if(!strcmp(name,"lockdownd"))dby_dwc3_stats[30]=1;
+  if(!strcmp(name,"bluetoothd"))return 1;
+  if(input_index(name)>=0)return 1;
+  for(unsigned i=0;i<10;++i)if(!strcmp(name,targets[i]))return 1;
+@@ -193,6 +196,7 @@
+  if(boot_ui_trace_publish)boot_ui_trace_publish();
+  ++capture_passes;
+  report_input_life(capture_passes);
++ dby_dwc3_stats[31]=capture_passes;
+  if(!__atomic_exchange_n(&publish_lock,1,__ATOMIC_ACQUIRE)) {
+   memcpy(published_rows,capture_rows,sizeof(published_rows));
+   published_passes=capture_passes;published_seen=capture_seen;
+--- a/configs/dby_w09_defconfig
++++ b/configs/dby_w09_defconfig
+@@ -149,7 +149,7 @@
+ # libDbyWifi.a 里是 110 个 ath11k 对象，DbyWifiStack.o 对 nw_wifi_start/step 的引用会惰性拉取多数成员，
+ # 但 MHI/QMI 的回调表要求整包在场，照 gts 的做法用 force_load。实测代价：内核约 +1.8 MiB。
+ # 回退 = 删掉本行末尾这两个 -Wl,-force_load 词（探针回到弱桩状态，栈永不启动）。
+-CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/link-stubs/libLinkStubs.a {tree}/build/dby-touch/libDbyTouch.a {tree}/build/dby-torch/libDbyTorch.a {tree}/build/dby-camera/libDbyCamera.a -Wl,-force_load,{tree}/build/gpusmmu/libDbyGpuSmmuProbe.a {tree}/build/gpupower/libDbyGpuPowerProbe.a {tree}/build/adreno-kits/libAdrenoKits.a {tree}/build/adreno740/libAdreno740.a -Wl,-force_load,{tree}/build/dbypcie/libDbyPcie.a -Wl,-force_load,{tree}/build/dby-wifi-probe/libDbyWifiProbe.a -Wl,-force_load,{tree}/build/dby-wifi/libDbyWifi.a -Wl,-force_load,{tree}/build/dby-bluetooth/libDbyBluetooth.a"
++CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/link-stubs/libLinkStubs.a {tree}/build/dby-touch/libDbyTouch.a {tree}/build/dby-torch/libDbyTorch.a {tree}/build/dby-camera/libDbyCamera.a -Wl,-force_load,{tree}/build/gpusmmu/libDbyGpuSmmuProbe.a {tree}/build/gpupower/libDbyGpuPowerProbe.a {tree}/build/adreno-kits/libAdrenoKits.a {tree}/build/adreno740/libAdreno740.a -Wl,-force_load,{tree}/build/dbypcie/libDbyPcie.a -Wl,-force_load,{tree}/build/qcom-dwc3/libQcomDwc3.a -Wl,-force_load,{tree}/build/dby-wifi-probe/libDbyWifiProbe.a -Wl,-force_load,{tree}/build/dby-wifi/libDbyWifi.a -Wl,-force_load,{tree}/build/dby-bluetooth/libDbyBluetooth.a"
+ # 蓝牙板级包（BT-S1，package/DbyBluetooth.cpp）：导出 dby_bt_probe()，只打印四行自检，零硬件副作用。
+ # 必须 force_load：这个归档里没有任何被别的对象强引用的符号（本步故意不改 package/BootProgress.c，
+ # 不带 weak_import 调用点），普通归档路径下一个member都不会被拉进来，镜像里也就没有那四行字符串。
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -396,6 +396,28 @@
+   char head[96];
+   snprintf(head, sizeof head, "#slot %u t=%us tag=%s", slot, now, &boot_progress_tag ? boot_progress_tag() : "");
+   at = put(out, at, cap, head, sizeof head);
++  /* R124: record even when the live banner was never displayed. */
++  {
++    extern volatile uint32_t dby_dwc3_stats[48];
++    extern void dby_usb_diagnostic(uint32_t [6]);
++    uint32_t q[6];
++    char row[192];
++    volatile uint32_t *u=dby_dwc3_stats;
++    dby_usb_diagnostic(q);
++    snprintf(row,sizeof row,"[R129 USB] phase=%u error=%u qualify=%u width=%u domain=%u step=%u launch=%u before=%x publish=%u after=%x",
++             q[0],q[1],q[2],q[3],q[4],q[5],u[39],u[36],u[37],u[38]);
++    at=put(out,at,cap,row,sizeof row);
++    snprintf(row,sizeof row,"[R129 XDCI] stage=%d id=%x irq=%u on=%u off=%u reset=%x start=%u cable=%x load=%x meta=%x first=%x retries=%u",
++             (int)u[0],u[1],u[11],u[12],u[13],u[14],u[19],u[20],u[21],u[35],u[45],u[46]);
++    at=put(out,at,cap,row,sizeof row);
++    snprintf(row,sizeof row,"[R129 CFG] calls=%u done=%u rc=%x ctl=%u ifc=%u mux=%u sample=%u configdSeen=%u lockdownSeen=%u passes=%u",
++             u[22],u[24],u[23],u[25],u[26],u[27],u[28],u[29],u[30],u[31]);
++    at=put(out,at,cap,row,sizeof row);
++    extern volatile uint32_t dby_config_maps[5];
++    snprintf(row,sizeof row,"[R129 MAP] files=%u named=%u plugin=%u ok=%u exec=%u",
++             dby_config_maps[0],dby_config_maps[1],dby_config_maps[2],dby_config_maps[3],dby_config_maps[4]);
++    at=put(out,at,cap,row,sizeof row);
++  }
+   if (&boot_progress_page_text) {
+     at = put(out, at, cap, "[page]", 8);
+     // 49, not 48: row 48 is captured-only by BootProgress.c and holds the TOUCH HID verdict. A slot is
+--- /dev/null
++++ b/patches/xnu/r129-usb-map.patch
+@@ -0,0 +1,33 @@
++--- a/bsd/kern/kern_mman.c
+++++ b/bsd/kern/kern_mman.c
++@@ -937,6 +937,24 @@
++ 	}
++ 
++ 	if (!mapanon) {
+++		if (strcmp(p->p_comm, "configd") == 0) {
+++			extern volatile uint32_t dby_config_maps[5];
+++			const char *leaf = vnode_getname(vp);
+++			__atomic_fetch_add(&dby_config_maps[0], 1u, __ATOMIC_RELAXED);
+++			if (leaf != NULL) {
+++				__atomic_fetch_add(&dby_config_maps[1], 1u, __ATOMIC_RELAXED);
+++				if (strcmp(leaf, "USBDeviceConfiguration") == 0) {
+++					__atomic_fetch_add(&dby_config_maps[2], 1u, __ATOMIC_RELAXED);
+++					if (result == KERN_SUCCESS) {
+++						__atomic_fetch_add(&dby_config_maps[3], 1u, __ATOMIC_RELAXED);
+++						if (prot & VM_PROT_EXECUTE) {
+++							__atomic_fetch_add(&dby_config_maps[4], 1u, __ATOMIC_RELAXED);
+++						}
+++					}
+++				}
+++				vnode_putname(leaf);
+++			}
+++		}
++ 		(void)vnode_put(vp);
++ 	}
++ 
++@@ -1718,3 +1736,5 @@
++ 	return 0;
++ }
++ #endif /* CONFIG_CODE_DECRYPTION */
+++
+++volatile uint32_t dby_config_maps[5];
+--- /dev/null
++++ b/scripts/build-qcom-dwc3.py
+@@ -0,0 +1,250 @@
++#!/usr/bin/env python3
++"""Build the QcomDwc3 SM8250 port (drivers/QcomDwc3/QcomDwc3Sm8250.cpp + package/DbyUsbProbe.cpp) for iPadOS 17.7.11 (21H461).
++
++The counterpart of UniXNU-sheng's USB block in build-gop-legacy-display-27.py, for this board's arm64 (no pointer authentication)
++split prelinked kernelcache, the same way build-sheng-hid-input.py binds NativeHidInput to the prelinked IOHIDDevice:
++
++  1. OriginalUsbXdciABI.h: the original AppleUSBXDCI as opaque storage (0x2440 bytes) and its 267 virtual slots, from
++     scripts/usb-abi-21H461.json (scripts/gen-usb17-abi.py). The hook slots and field offsets below were read from Apple's own
++     AppleT8011USBXDCI and AppleUSBXDCI in the same kernelcache (docs/usb-plan.md section 4).
++  2. Both sources compiled with the kernel's C++ recipe (IOPlatformExpert.cpo.json), as LegacyDisplayProbe.cpp is.
++  3. The compiled QcomDwc3Xdci vtable checked slot by slot: exactly 267 entries, owned entries only at the hooks and the
++     per-class ones, every inherited AppleUSBXDCI entry bound to that slot's original target, IOService entries only where the
++     original has the kernel's own.
++  4. usb-bindings.S: absolute symbols for every original AppleUSBXDCI symbol the object uses (vtable entries, the qualified start
++     and controllerReset calls, constructor, destructor, metaclass, vtable), at the original address plus the profile's prelink
++     slide (-0x1000000: original kexts sit 16 MiB lower in the emitted kernel; checked against the previous kernel when it holds
++     AppleUSBXDCI).
++  5. QcomDwc3Sm8250.late.o without __mod_init_func (DbyUsbProbe.cpp runs the initializer between preModLoad and postModLoad),
++     archived with the probe and the bindings into build/qcom-dwc3/libQcomDwc3.a, which configs/gts7xlwifi_defconfig force-loads.
++
++usage: build-qcom-dwc3.py [--out DIR]   (default: <tree>/build/qcom-dwc3)
++"""
++import argparse
++import hashlib
++import json
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from native_prelink import macho, backed_offset  # noqa: E402
++
++SLIDE = -0x1000000
++# 21H461 AppleUSBXDCI hooks (slot: macro, return, evidence in AppleT8011USBXDCI / AppleUSBXDCI):
++HOOKS = {
++    179: ('XDCI_KEEP_CONFIGURATIONS', 'bool', 'pure; T8011: IOPort transport type check (upstream 24A446 slot 179)'),
++    255: ('XDCI_TRANSPORT_ACTIVE', 'bool', 'pure; T8011: IOPort type check; caller returns this+0x23d8 when true'),
++    256: ('XDCI_POWER_ON', 'IOReturn', 'pure; T8011 log string "powerOn"; caller fails on nonzero'),
++    257: ('XDCI_POWER_OFF', 'IOReturn', 'pure; T8011 log string "powerOff"; result ignored'),
++    258: ('XDCI_PARAMETERS', 'void', 'pure; T8011 stores {4, 0x2ee, 16, 3} at this+0x2410'),
++    263: ('XDCI_CONTROLLER_RESET', 'IOReturn', 'concrete; log "controllerReset ... resetting core"; caller cbz w0'),
++    264: ('XDCI_PERIODIC_ON', 'void', 'pure; T8011 ret; called when the periodic masks (+0x36c/+0x370) leave 0'),
++    265: ('XDCI_PERIODIC_OFF', 'void', 'pure; T8011 ret; called when both masks return to 0'),
++}
++# AppleUSBXDCI's own overrides of IOService slots (targets in __PLK_TEXT_EXEC), named from the native IOService vtable.
++IOSERVICE_OVERRIDES = {
++    14: 'void free() override;',
++    21: 'bool init(OSDictionary *properties=nullptr) override;',
++    44: 'IOReturn setProperties(OSObject *) override;',
++    76: 'bool willTerminate(IOService *,IOOptionBits) override;',
++    86: 'bool start(IOService *) override;',
++    87: 'void stop(IOService *) override;',
++    111: 'IOWorkLoop *getWorkLoop() const override;',
++    117: 'IOReturn callPlatformFunction(const OSSymbol *,bool,void *,void *,void *,void *) override;',
++}
++FIELDS = {'kXdciRegisterMap': 0x230, 'kXdciRegisters': 0x238, 'kXdciParameters': 0x2410}
++# AppleUSBXDCI C2 (calls IOUSBDeviceController C2, stores the vptr) and D2 (AppleT8011USBXDCI's D1/D0 reach it through a stub).
++C2, D2 = 0xfffffff0065420b4, 0xfffffff0065420d4
++OWNED = ('__ZN12QcomDwc3Xdci', '__ZNK12QcomDwc3Xdci')
++
++
++def run(cmd, **kw):
++    return subprocess.check_output([str(x) for x in cmd], timeout=180, **kw)
++
++
++def require(value, why):
++    if not value:
++        raise SystemExit('build-qcom-dwc3: ' + why)
++
++
++def sha(path):
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    p.add_argument('--out', type=Path, default=ROOT / 'build/qcom-dwc3')
++    a = p.parse_args()
++    out = a.out.resolve()
++    out.mkdir(parents=True, exist_ok=True)
++    build(out)
++
++def build(out):
++    abi = json.loads((Path(__import__('os').environ['DBY_USB_TRIAL'])/'usb-abi-21H461.json').read_text())
++    x = abi['classes']['AppleUSBXDCI']
++    slots = [int(v, 16) for v in x['slots']]
++    size = int(x['instance_size'], 16)
++    pure = set(x['pure_slots'])
++    require(len(slots) == 267 and size == 0x2440, 'unexpected AppleUSBXDCI layout in usb-abi-21H461.json')
++    require(pure == {179, 255, 256, 257, 258, 264, 265}, f'unexpected pure slots {sorted(pure)}')
++    require(pure <= set(HOOKS), 'every pure slot needs a hook')
++    vtable, metaclass = int(x['vtable'], 16), int(x['gMetaClass'], 16)
++
++    # Optional cross-check: the previous kernel, if it already prelinks AppleUSBXDCI, holds the same 267 targets 16 MiB lower.
++    previous = ROOT.parent / 'kernel' / 'kernel.macho'
++    checked = False
++    if previous.is_file():
++        raw = previous.read_bytes()
++        image = macho(raw)
++        try:
++            at = backed_offset(image['segments'], vtable + 16 + SLIDE, 8 * 267, len(raw))
++            got = struct.unpack_from('<267Q', raw, at)
++            if got[7] == slots[7] + SLIDE:
++                # Only kext-code targets move by the slide; inherited kernel methods are rebound to the native kernel.
++                plk = (0xfffffff005920000, 0xfffffff005920000 + 0x1380000)
++                moved = [i for i in range(267) if plk[0] <= slots[i] < plk[1]]
++                require(all(got[i] == slots[i] + SLIDE for i in moved), 'previous kernel: AppleUSBXDCI vtable differs from the fixture')
++                checked = True
++        except ValueError:
++            pass
++
++    header = '''// Generated by scripts/build-qcom-dwc3.py from scripts/usb-abi-21H461.json (iPadOS 17.7.11, 21H461): opaque private storage only.
++#pragma once
++#include <IOKit/IOService.h>
++'''
++    for slot, (macro, _, why) in sorted(HOOKS.items()):
++        header += f'#define {macro} opaque{slot}   // {why}\n'
++    for name, value in FIELDS.items():
++        header += f'constexpr unsigned {name} = {value:#x};\n'
++    header += f'''class AppleUSBXDCI : public IOService {{
++ OSDeclareAbstractStructors(AppleUSBXDCI)
++ unsigned char originalPrivate[{size:#x}-sizeof(IOService)];
++public:
++'''
++    for slot in sorted(IOSERVICE_OVERRIDES):
++        header += ' ' + IOSERVICE_OVERRIDES[slot] + '\n'
++    for i in range(168, 267):
++        ret = HOOKS[i][1] if i in HOOKS else 'void'
++        header += f' virtual {ret} opaque{i}(){"=0" if i in pure else ""};\n'
++    header += f'}};\nstatic_assert(sizeof(AppleUSBXDCI)=={size:#x},"Original controller instance size");\n'
++    (out / 'OriginalUsbXdciABI.h').write_text(header)
++
++    # The kernel's C++ recipe, replayed as build-gop-legacy-display.py replays it for LegacyDisplayProbe.cpp.
++    record = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json')
++                        .read_text().strip().rstrip(','))
++    import os
++    trial = Path(os.environ['DBY_USB_TRIAL'])
++    probes = [trial/'DbyUsbProbe.cpp']
++    driver = trial/'QcomDwc3Sm8250.cpp'
++    stage = Path(tempfile.mkdtemp(prefix='unixnu-qcom-dwc3-'))
++
++    def compile_cpp(source, obj):
++        staged = stage / source.name
++        shutil.copyfile(source, staged)
++        require(sha(staged) == sha(source), f'{source} changed while it was copied; rerun')
++        command, args, i, suppressions = [], record['arguments'], 0, []
++        while i < len(args):
++            v = args[i]
++            if v == record['file']:
++                command.append(str(staged))
++            elif v == '-o':
++                command += ['-o', str(obj)]
++                i += 1
++            elif v in ('-MF', '-MT', '-MJ'):
++                i += 1
++            elif v == '-Xclang' and args[i + 1].startswith('-W'):
++                i += 1
++            elif v.startswith('-Wno-'):
++                suppressions.append(v)
++            elif not v.startswith(('-W', '-DXNU_BOOT_PROGRESS=')):
++                command.append(v)
++            i += 1
++        command += ['-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
++                    '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator', '-Wno-deprecated-enum-enum-conversion',
++                    '-I', str(record['directory']), '-I', str(ROOT / '.cache/xnu-work/osfmk'),
++                    '-I', str(out), '-I', str(driver.parent)] + suppressions
++        run(command, cwd=record['directory'])
++        return command
++
++    obj, probe_obj = out / 'QcomDwc3Sm8250.o', out / 'DbyUsbProbe.o'
++    command = compile_cpp(driver, obj)
++    compile_cpp(probes[0], probe_obj)
++
++    # The compiled vtable, through its relocations (build-sheng-hid-input.py's reader).
++    raw = obj.read_bytes()
++    om = macho(raw)
++    st = next(p for c, p, _ in om['commands'] if c == 2)
++    sy, count, strings, _ = struct.unpack_from('<4I', raw, st + 8)
++    symbols = []
++    for i in range(count):
++        ix, kind, section, _, va = struct.unpack_from('<IBBHQ', raw, sy + i * 16)
++        symbols.append((raw[strings + ix:raw.index(b'\0', strings + ix)].decode(), va, kind))
++    vt = next(va for name, va, _ in symbols if name == '__ZTV12QcomDwc3Xdci')
++    relocations = {}
++    for segment in om['segments']:
++        for sec in segment['sections']:
++            if sec['va'] <= vt < sec['va'] + sec['size']:
++                ro, rc = struct.unpack_from('<2I', raw, sec['command_offset'] + 56)
++                for i in range(rc):
++                    offset, bits = struct.unpack_from('<2I', raw, ro + i * 8)
++                    if bits >> 27 & 1 and bits >> 28 == 0 and bits >> 25 & 3 == 3:
++                        relocations[sec['va'] + offset] = symbols[bits & 0xffffff][0]
++    compiled = [relocations.get(vt + 16 + 8 * i) for i in range(267)]
++    require(all(compiled) and vt + 16 + 8 * 267 not in relocations, 'compiled vtable is not exactly 267 entries')
++    plk = (0xfffffff005920000, 0xfffffff005920000 + 0x1380000)   # __PLK_TEXT_EXEC of this kernelcache
++    bindings = {'__ZN12AppleUSBXDCIC2EPK11OSMetaClass': C2 + SLIDE, '__ZN12AppleUSBXDCID2Ev': D2 + SLIDE,
++                '__ZN12AppleUSBXDCI10gMetaClassE': metaclass + SLIDE, '__ZTV12AppleUSBXDCI': vtable + SLIDE}
++    owned = []
++    for i, name in enumerate(compiled):
++        if name.startswith(OWNED):
++            owned.append(i)
++        elif '12AppleUSBXDCI' in name:
++            require(i not in pure, f'slot {i} ({name}) inherits a pure original slot')
++            require(bindings.setdefault(name, slots[i] + SLIDE) == slots[i] + SLIDE, f'{name}: two original addresses')
++        else:
++            require(i < 168 and not plk[0] <= slots[i] < plk[1], f'slot {i} ({name}) skips an AppleUSBXDCI override')
++    want = sorted({0, 1, 7, 44, 86} | set(HOOKS))
++    require(owned == want, f'owned slots {owned}, expected {want}')
++    undefined = {n for n, _, k in symbols if k == 1 and '12AppleUSBXDCI' in n}
++    by_name = {n: i for i, n in enumerate(compiled)}
++    for name in sorted(undefined - set(bindings)):
++        # A qualified call (AppleUSBXDCI::start, AppleUSBXDCI::opaque263) names a slot the vtable inherits or overrides.
++        slot = 44 if name == "__ZN12AppleUSBXDCI13setPropertiesEP8OSObject" else 86 if name == '__ZN12AppleUSBXDCI5startEP9IOService' else (
++            int(name.split('opaque')[1].split('E')[0]) if 'opaque' in name else by_name.get(name))
++        require(slot is not None and slot not in pure, f'{name}: not an original concrete AppleUSBXDCI slot')
++        bindings[name] = slots[slot] + SLIDE
++    require(undefined <= set(bindings), 'unbound original imports: ' + str(sorted(undefined - set(bindings))))
++    probe_raw = probe_obj.read_bytes()
++    require(b'12AppleUSBXDCI' not in probe_raw, 'the probe must not reach the original class directly')
++
++    from kernel_target import TRIPLE
++    asm = out / 'usb-bindings.S'
++    asm.write_text(''.join(f'.globl {n}\n.set {n}, {v:#x}\n' for n, v in sorted(bindings.items())))
++    clang = shutil.which('clang') or 'clang'
++    run([clang, '-target', TRIPLE, '-c', asm, '-o', out / 'usb-bindings.o'])
++    llvm = Path(shutil.which('llvm-objcopy')).parent
++    late = out / 'QcomDwc3Sm8250.late.o'
++    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_QcomDwc3Sm8250.cpp',
++         obj, late])
++    archive = out / 'libQcomDwc3.a'
++    archive.unlink(missing_ok=True)
++    run(['llvm-ar', 'rcs', archive, late, probe_obj, out / 'usb-bindings.o'])
++    (out / 'build-report.json').write_text(json.dumps({
++        'os': abi['os'], 'kernelcache_sha256': abi['kernelcache_sha256'], 'slide': hex(SLIDE),
++        'previous_kernel_vtable_checked': checked, 'owned_slots': owned, 'hooks': {str(k): v[0] for k, v in HOOKS.items()},
++        'fields': {k: hex(v) for k, v in FIELDS.items()}, 'bindings': {n: hex(v) for n, v in sorted(bindings.items())},
++        'compile_command': command, 'archive_sha256': sha(archive),
++        'source_sha256': {str(s): sha(s) for s in (driver, probes[0], 
++                                                   Path(__import__('os').environ['DBY_USB_TRIAL'])/'usb-abi-21H461.json')}}, indent=2) + '\n')
++    print(f'QcomDwc3: {len(bindings)} original bindings, owned slots {owned}, previous-kernel check {"done" if checked else "skipped"}')
++    print(archive)
++
++
++if __name__ == '__main__':
++    main()
+--- /dev/null
++++ b/experiments/usb/QcomDwc3Sm8250.cpp
+@@ -0,0 +1,275 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// SM8250 (SM-T970, gts7xlwifi) device-mode port of UniXNU/QcomDwc3 e4efe95 QcomDwc3.cpp for iPadOS 17.7.11 (21H461).
++// DBY-W09 R122: firmware-qualified USB2 only. No MUIC, QMP, rail or clock programming.
++#include "OriginalUsbXdciABI.h"
++#include <IOKit/IOLib.h>
++#include <IOKit/pwr_mgt/IOPM.h>
++#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern "C" {
++IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
++volatile uint32_t dby_dwc3_stats[48];
++}
++
++namespace {
++
++constexpr uint64_t kAppleWindow=0xa60c000, kGicd=0x17a00000;
++constexpr uint32_t kIrq=133+32;
++extern "C" int dby_usb_prepared(void);
++extern "C" int dby_usb_vbus(int);
++struct Region {IOMemoryMap *map; volatile uint32_t *va;};
++void stage(int value) {dby_dwc3_stats[0] = (uint32_t)value;}
++bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
++    IODeviceMemory *d = IODeviceMemory::withRange(pa, bytes);
++    r.map = d ? d->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    OSSafeReleaseNULL(d);
++    r.va = r.map ? reinterpret_cast<volatile uint32_t *>(r.map->getVirtualAddress()) : nullptr;
++    return r.va != nullptr;
++}
++void release(Region &r) {if (r.map) r.map->release(); r = {};}
++void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
++Region gicd;
++void maskLine(bool masked) {
++    // GICD ICENABLER / ISENABLER for this one line (this board's ArmCpu exports no mask call; a weak import of a symbol nothing
++    // defines does not link in this kernel).
++
++    gicd.va[((masked ? 0x180u : 0x100u) + (kIrq / 32) * 4) / 4] = 1u << (kIrq % 32);
++    barrier();
++}
++}  // namespace
++
++// The controller's provider: the register window and the core interrupt, in the IOService terms IOFilterInterruptEventSource uses.
++class QcomDwc3Nub : public IOService {
++    OSDeclareDefaultStructors(QcomDwc3Nub)
++    IOInterruptAction action = nullptr;
++    OSObject *target = nullptr;
++    void *refcon = nullptr;
++    bool enabled = false;
++    static QcomDwc3Nub *volatile active;
++    static bool attached;
++    static void primary(void *) {
++        QcomDwc3Nub *self = active;
++        dby_dwc3_stats[11] = dby_dwc3_stats[11] + 1;
++        if (self && self->action && self->enabled) self->action(self->target, self->refcon, self, 0);
++    }
++public:
++    void activate() {active = this; __asm__ volatile("dmb ish" ::: "memory");}
++    IOReturn getInterruptType(int source, int *type) override {
++        if (source != 0 || !type) return kIOReturnNoInterrupt;
++        *type = kIOInterruptTypeLevel;
++        return kIOReturnSuccess;
++    }
++    IOReturn registerInterrupt(int source, OSObject *owner, IOInterruptAction handler, void *context) override {
++        if (source != 0 || !handler) return kIOReturnNoInterrupt;
++        if (action) return kIOReturnNoResources;
++        target = owner; refcon = context; action = handler; enabled = false;
++        __asm__ volatile("dmb ish" ::: "memory");
++        if (!attached) {
++            if (!&armcpu_spi_attach) {action = nullptr; return kIOReturnUnsupported;}
++            if (armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {action = nullptr; return kIOReturnNoResources;}
++            attached = true;
++        }
++        maskLine(true);
++        return kIOReturnSuccess;
++    }
++    IOReturn unregisterInterrupt(int source) override {
++        if (source != 0) return kIOReturnNoInterrupt;
++        enabled = false;
++        maskLine(true);
++        action = nullptr; target = nullptr; refcon = nullptr;
++        return kIOReturnSuccess;
++    }
++    IOReturn enableInterrupt(int source) override {
++        if (source != 0) return kIOReturnNoInterrupt;
++        enabled = true;
++        maskLine(false);
++        return kIOReturnSuccess;
++    }
++    IOReturn disableInterrupt(int source) override {
++        if (source != 0) return kIOReturnNoInterrupt;
++        enabled = false;
++        maskLine(true);
++        return kIOReturnSuccess;
++    }
++};
++QcomDwc3Nub *volatile QcomDwc3Nub::active;
++bool QcomDwc3Nub::attached;
++OSDefineMetaClassAndStructors(QcomDwc3Nub, IOService)
++
++class QcomDwc3Xdci : public AppleUSBXDCI {
++    OSDeclareDefaultStructors(QcomDwc3Xdci)
++    uint8_t *self() {return reinterpret_cast<uint8_t *>(this);}
++    volatile uint32_t *regs() {return *reinterpret_cast<volatile uint32_t **>(self() + kXdciRegisters);}
++    uint32_t read(uint32_t offset) {return regs()[offset / 4];}
++    void write(uint32_t offset, uint32_t value) {regs()[offset / 4] = value; barrier();}
++    uint32_t *parameters() {return reinterpret_cast<uint32_t *>(self() + kXdciParameters);}
++public:
++    IOReturn setProperties(OSObject *properties) override {
++        __atomic_fetch_add(&dby_dwc3_stats[22],1u,__ATOMIC_RELAXED);
++        IOReturn result=AppleUSBXDCI::setProperties(properties);
++        __atomic_store_n(&dby_dwc3_stats[23],(uint32_t)result,__ATOMIC_RELAXED);
++        __atomic_fetch_add(&dby_dwc3_stats[24],1u,__ATOMIC_RELAXED);
++        return result;
++    }
++    // What AppleT8011USBXDCI::start does before its super call: map the provider's first range, keep the map and its address.
++    bool start(IOService *provider) override {
++        IOMemoryMap *map = provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
++        if (!map) return false;
++        *reinterpret_cast<IOMemoryMap **>(self() + kXdciRegisterMap) = map;
++        *reinterpret_cast<uint64_t *>(self() + kXdciRegisters) = map->getVirtualAddress();
++        return AppleUSBXDCI::start(provider);
++    }
++    // False keeps the family's own configuration list: Apple's SoC class answers from its IOPort transport object, and this
++    // class has none (upstream: bNumConfigurations 0 and host resets otherwise).
++    bool XDCI_KEEP_CONFIGURATIONS() override {return false;}
++    bool XDCI_TRANSPORT_ACTIVE() override {return true;}
++    IOReturn XDCI_POWER_ON() override {
++        dby_dwc3_stats[12] = dby_dwc3_stats[12] + 1;
++        if (!dby_usb_vbus(1)) return kIOReturnError;
++        dby_dwc3_stats[15] = read(0x70c);
++        return kIOReturnSuccess;
++    }
++    IOReturn XDCI_POWER_OFF() override {
++        dby_dwc3_stats[13] = dby_dwc3_stats[13] + 1;
++        if (!dby_usb_vbus(0)) return kIOReturnError;
++        return kIOReturnSuccess;
++    }
++    // [0] interrupters (one line, one event buffer), [1] GCTL PWRDNSCALE, [2] DCFG NUMP, [3] the count AppleT8011USBXDCI sets to 3
++    // (21H461 caps it by another field). [1] and [2] are replaced from the hardware in the reset below, before the kext applies them.
++    void XDCI_PARAMETERS() override {
++        uint32_t *f = parameters();
++        f[0] = 1; f[1] = 0x2ee; f[2] = 4; f[3] = 3;
++    }
++    IOReturn XDCI_CONTROLLER_RESET() override {
++        const IOReturn result = AppleUSBXDCI::XDCI_CONTROLLER_RESET();
++        dby_dwc3_stats[14] = (uint32_t)result;
++        if (result != kIOReturnSuccess) return result;
++        uint32_t *f = parameters();
++        // dwc3_core_setup_global_control keeps the power down scale the hardware resets to.
++        const uint32_t gctl = read(0x110);
++        f[1] = gctl >> 19;
++        write(0x110, (gctl & ~(3u << 12)) | 2u << 12);
++        // dwc3_gadget_setup_nump: RAM2 bytes less 24 for the event overhead and 16 per setup, in 1 KiB packets, at most 16.
++        const uint32_t hw0 = read(0x140), hw6 = read(0x158), hw7 = read(0x15c);
++        const uint32_t mdwidth = ((hw0 >> 8) & 0xffu) | ((hw6 >> 8) & 3u) << 8;
++        const uint32_t ram2 = hw7 >> 16;
++        const uint32_t nump = ram2 * mdwidth / 8 > 40 ? (ram2 * mdwidth / 8 - 40) / 1024 : 1;
++        f[2] = nump > 16 ? 16 : nump ? nump : 1;
++        dby_dwc3_stats[2] = hw0; dby_dwc3_stats[3] = read(0x14c); dby_dwc3_stats[4] = hw7;
++        // sm8250.dtsi usb_1_dwc3: snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk.
++        write(0x200, read(0x200) & ~(1u << 6 | 1u << 8));
++
++        write(0x700, read(0x700) & ~7u);   // high speed
++        dby_dwc3_stats[16] = read(0x700); dby_dwc3_stats[17] = read(0x110); dby_dwc3_stats[18] = read(0x200);
++        return result;
++    }
++    // AppleUSBXDCI calls these when the first periodic endpoint opens and the last closes (Apple's fabric bandwidth): nothing here.
++    void XDCI_PERIODIC_ON() override {}
++    void XDCI_PERIODIC_OFF() override {}
++    // The family's power states: 4 starts the bus (the cable-connected path of Apple's SoC classes), 0 takes it off.
++    IOReturn cable(bool connected) {return changePowerStateTo(connected ? 4 : 0);}
++};
++OSDefineMetaClassAndStructors(QcomDwc3Xdci, AppleUSBXDCI)
++
++namespace {
++QcomDwc3Xdci *gController;
++
++bool bringUp() {
++    stage(1);
++    if (!dby_usb_prepared()) {stage(-1); return false;}
++    if (!mapRegion(gicd,kGicd,0x1000)) {stage(-7); return false;}
++    stage(8);
++    Region window = {};
++    if (!mapRegion(window, kAppleWindow, 0x1000)) {stage(-8); return false;}
++    const uint32_t id = window.va[0x120 / 4];
++    dby_dwc3_stats[1] = id;
++    release(window);
++    if ((id & 0xffff0000u) != 0x55330000u && (id & 0xffff0000u) != 0x33310000u && (id & 0xffff0000u) != 0x33320000u) {stage(-9); return false;}
++    stage(9);
++    return true;
++}
++}  // namespace
++
++extern "C" bool dby_dwc3_bring_up(uint32_t options) {
++    dby_dwc3_stats[6] = options;
++    return bringUp();
++}
++extern "C" void dby_dwc3_stat(unsigned index, uint32_t value) {if (index < 48) dby_dwc3_stats[index] = value;}
++
++// After the module's metaclasses are registered: publish the provider and start the controller in the device role.
++static uint32_t serviceCount(const char *name) {
++    OSDictionary *match=IOService::serviceMatching(name);
++    OSIterator *it=match?IOService::getMatchingServices(match):nullptr;
++    uint32_t n=it?0u:0xffffffffu;
++    while(it && n<32 && it->getNextObject()) ++n;
++    OSSafeReleaseNULL(it); OSSafeReleaseNULL(match);
++    return n;
++}
++extern "C" void dby_dwc3_publish(void) {
++    do {
++        OSData *zero = OSData::withBytes("\0\0\0\0", 4);
++        QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
++        IOService *platform = IOService::getPlatform();
++        IODeviceMemory *range = IODeviceMemory::withRange(kAppleWindow, 0x1000);
++        OSArray *ranges = range ? OSArray::withObjects((const OSObject **)&range, 1) : nullptr;
++        if (!nub || !nub->init() || !ranges || !zero || !platform) {stage(-12); break;}
++        nub->setDeviceMemory(ranges);
++        nub->setName("usb-drd0");
++        nub->setProperty("bus-number", zero);
++        nub->setProperty("configuration-string", (void *)"standardMuxOnly", 16);
++        // snps,dis-u1-entry-quirk, snps,dis-u2-entry-quirk.
++        nub->setProperty("u1-init-disable", true);
++        nub->setProperty("u2-init-disable", true);
++        if (!nub->attach(platform)) {stage(-13); break;}
++        nub->registerService();
++        nub->activate();
++        OSSafeReleaseNULL(ranges); OSSafeReleaseNULL(range); OSSafeReleaseNULL(zero);
++        stage(10);
++        QcomDwc3Xdci *controller = OSTypeAlloc(QcomDwc3Xdci);
++        if (!controller || !controller->init()) {stage(-14); break;}
++        if (!controller->attach(nub)) {stage(-15); break;}
++        const bool started = controller->start(nub);
++        dby_dwc3_stats[19] = started;
++        if (!started) {stage(-16); break;}
++        stage(11);
++        gController = controller;
++        // Publish at most once if the original driver has not published itself.
++        const IOOptionBits initial = controller->getState();
++        dby_dwc3_stats[36] = initial;
++        if (initial & kIOServiceInactiveState) {stage(-17); return;}
++        if (!(initial & (kIOServiceRegisteredState | kIOServiceFirstPublishState))) {
++            dby_dwc3_stats[37] = 1;
++            controller->registerService();
++        }
++        dby_dwc3_stats[38] = controller->getState();
++        if (controller->isInactive()) {stage(-17); return;}
++        // A USB host on the cable: lockdownd's launch event, then the family goes on the bus once configd's description arrives.
++        IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
++        dby_dwc3_stats[44] = 1;
++        // R125: requestPowerState returns before queuing when PM is not initialized.
++        // Retry only this case on the dedicated worker, never an accepted request.
++        IOReturn rc = controller->cable(true);
++        dby_dwc3_stats[45] = (uint32_t)rc;
++        dby_dwc3_stats[20] = (uint32_t)rc;
++        for (unsigned attempt=1; rc==kIOPMNotYetInitialized && attempt<=120; ++attempt) {
++            IOSleep(500);
++            if (controller->isInactive()) {stage(-17); return;}
++            rc = controller->cable(true);
++            dby_dwc3_stats[20] = (uint32_t)rc;
++            dby_dwc3_stats[46] = attempt;
++        }
++        dby_dwc3_stats[38] = controller->getState();
++        stage(12);
++        for(unsigned sample=1;sample<=12;++sample) {
++            IOSleep(2000);
++            dby_dwc3_stats[25]=serviceCount("IOUSBDeviceController");
++            dby_dwc3_stats[26]=serviceCount("IOUSBDeviceInterface");
++            dby_dwc3_stats[27]=serviceCount("AppleUSBDeviceMux");
++            dby_dwc3_stats[28]=sample;
++        }
++    } while (false);
++}
+--- /dev/null
++++ b/experiments/usb/DbyUsbProbe.cpp
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IORegistryEntry.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <libkern/c++/OSMetaClass.h>
++#include <libkern/OSKextLib.h>
++#include <pexpert/pexpert.h>
++#include <kern/thread.h>
++
++extern "C" {
++extern kmod_info_t g_kernel_kmod_info;
++kern_return_t OSKextLoadKextWithIdentifier(const char *);
++bool dby_dwc3_bring_up(uint32_t options);
++void dby_dwc3_publish(void);
++void dby_dwc3_stat(unsigned index, uint32_t value);
++void dby_dwc3_static_init(void) __asm__("__GLOBAL__sub_I_QcomDwc3Sm8250.cpp");
++extern volatile uint32_t dby_dwc3_stats[48];
++}
++
++namespace {
++void worker(void *, wait_result_t) {
++    thread_set_thread_name(current_thread(), "dby-usb");
++    if (!dby_dwc3_bring_up(1)) {thread_terminate(current_thread()); return;}
++    // AppleUSBXDCI has no personality of its own, so nothing has loaded it: its constructors and metaclasses, and those of
++    // IOUSBDeviceFamily below it, run on this load.
++    const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.driver.AppleUSBXDCI");
++    dby_dwc3_stat(21, (uint32_t)loaded);
++    if (loaded != kOSReturnSuccess) {dby_dwc3_stats[0] = (uint32_t)-9; thread_terminate(current_thread()); return;}
++    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
++    if (!handle) {dby_dwc3_stats[0] = (uint32_t)-10; thread_terminate(current_thread()); return;}
++    dby_dwc3_static_init();
++    const OSReturn registered = OSMetaClass::postModLoad(handle);
++    dby_dwc3_stat(35, 1u | (uint32_t)registered << 8);
++    if (registered) {dby_dwc3_stats[0] = (uint32_t)-11; thread_terminate(current_thread()); return;}
++    dby_dwc3_publish();
++    thread_terminate(current_thread());
++}
++}  // namespace
++extern "C" void dby_usb_start(void) {
++    unsigned options = 0;
++    int debug=0;
++    if (!PE_parse_boot_argn("dby-usb",&options,sizeof options) || options!=1 ||
++        (PE_parse_boot_argn("qcom-usb-debug",&debug,sizeof debug) && debug)) return;
++    thread_t thread = nullptr;
++    if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
++}
+--- /dev/null
++++ b/experiments/usb/usb-abi-21H461.json
+@@ -0,0 +1,1969 @@
++{
++ "os": "iPadOS 17.7.11 (21H461)",
++ "kernelcache_sha256": "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7",
++ "arch": "arm64 (no PAC)",
++ "cxa_pure_virtual": "0xfffffff0077785e0",
++ "classes": {
++  "IOUSBDeviceController": {
++   "kext_header": "0xfffffff0054789c0",
++   "gMetaClass": "0xfffffff007b1a4c8",
++   "super": "0xfffffff007942cb8",
++   "instance_size": "0x228",
++   "vtable": "0xfffffff006e81d90",
++   "slot_count": 234,
++   "pure_slots": [
++    175,
++    177,
++    179,
++    180,
++    181,
++    182,
++    183,
++    184,
++    185,
++    186,
++    187,
++    188,
++    189,
++    192,
++    193,
++    199,
++    202,
++    227
++   ],
++   "slots": [
++    "0xfffffff00617ba28",
++    "0xfffffff00617ba2c",
++    "0xfffffff00774e018",
++    "0xfffffff00774e02c",
++    "0xfffffff00774e034",
++    "0xfffffff00774e044",
++    "0xfffffff00774e054",
++    "0xfffffff00617ba30",
++    "0xfffffff00774b56c",
++    "0xfffffff00774e178",
++    "0xfffffff00774e1fc",
++    "0xfffffff00774e20c",
++    "0xfffffff007795ba0",
++    "0xfffffff00774e2cc",
++    "0xfffffff00617d7ec",
++    "0xfffffff0077acbcc",
++    "0xfffffff0077acd48",
++    "0xfffffff0077acec4",
++    "0xfffffff0077ad040",
++    "0xfffffff0077ad0c0",
++    "0xfffffff0077ad140",
++    "0xfffffff0077b4808",
++    "0xfffffff0077ad49c",
++    "0xfffffff0077ad5b8",
++    "0xfffffff0077ad798",
++    "0xfffffff0077ad7fc",
++    "0xfffffff0077ad860",
++    "0xfffffff0077ad8e4",
++    "0xfffffff0077ad970",
++    "0xfffffff0077ada38",
++    "0xfffffff0077adb00",
++    "0xfffffff0077adbfc",
++    "0xfffffff0077adc44",
++    "0xfffffff0077adc8c",
++    "0xfffffff0077add88",
++    "0xfffffff0077adddc",
++    "0xfffffff0077ade30",
++    "0xfffffff0077adfac",
++    "0xfffffff0077ae128",
++    "0xfffffff0077ae2a4",
++    "0xfffffff0077ae3b4",
++    "0xfffffff0077ae4c4",
++    "0xfffffff0077ae5d4",
++    "0xfffffff0077b48bc",
++    "0xfffffff006185610",
++    "0xfffffff0077ae85c",
++    "0xfffffff0077ae9b8",
++    "0xfffffff0077aead4",
++    "0xfffffff0077aeb14",
++    "0xfffffff0077aec70",
++    "0xfffffff0077aed8c",
++    "0xfffffff0077aedcc",
++    "0xfffffff0077aef0c",
++    "0xfffffff0077af04c",
++    "0xfffffff0077af1a0",
++    "0xfffffff0077af2c4",
++    "0xfffffff0077af5fc",
++    "0xfffffff0077af85c",
++    "0xfffffff0077af988",
++    "0xfffffff0077afbe8",
++    "0xfffffff0077afc88",
++    "0xfffffff0077afe64",
++    "0xfffffff0077aff20",
++    "0xfffffff0077affe8",
++    "0xfffffff0077b0144",
++    "0xfffffff0077b01d0",
++    "0xfffffff0077b02a0",
++    "0xfffffff0077b030c",
++    "0xfffffff0077b035c",
++    "0xfffffff0077b03e8",
++    "0xfffffff0077b046c",
++    "0xfffffff0077b04d8",
++    "0xfffffff0077b0a08",
++    "0xfffffff0077b0b00",
++    "0xfffffff0077b48c0",
++    "0xfffffff0077b4974",
++    "0xfffffff0077b49dc",
++    "0xfffffff0077b4a00",
++    "0xfffffff0077e0dd8",
++    "0xfffffff0077e21f0",
++    "0xfffffff0077b4ad8",
++    "0xfffffff0077b4bdc",
++    "0xfffffff0077b4e9c",
++    "0xfffffff0077b516c",
++    "0xfffffff0077b5174",
++    "0xfffffff0077b53a4",
++    "0xfffffff00617ca68",
++    "0xfffffff00617d644",
++    "0xfffffff0077b53d8",
++    "0xfffffff0077b5504",
++    "0xfffffff0077b5628",
++    "0xfffffff0077b5684",
++    "0xfffffff0077b56f0",
++    "0xfffffff0077b5708",
++    "0xfffffff0077b5728",
++    "0xfffffff0077b5730",
++    "0xfffffff0077b5914",
++    "0xfffffff0077b5d18",
++    "0xfffffff0077b5ed8",
++    "0xfffffff0077b5f3c",
++    "0xfffffff0077b5f48",
++    "0xfffffff0077b5f90",
++    "0xfffffff0077b5f9c",
++    "0xfffffff0077b5fa4",
++    "0xfffffff0077b5fe8",
++    "0xfffffff0077b6170",
++    "0xfffffff0077b6204",
++    "0xfffffff0077b6298",
++    "0xfffffff0077b63ac",
++    "0xfffffff0077b6740",
++    "0xfffffff0077b6af4",
++    "0xfffffff0077b6b60",
++    "0xfffffff0077b6b90",
++    "0xfffffff0077b6ba4",
++    "0xfffffff0077b6cc0",
++    "0xfffffff0077b6cd4",
++    "0xfffffff0077b6ce8",
++    "0xfffffff00617d860",
++    "0xfffffff0077b716c",
++    "0xfffffff0077b7210",
++    "0xfffffff0077b7218",
++    "0xfffffff0077b728c",
++    "0xfffffff0077b7308",
++    "0xfffffff0077b734c",
++    "0xfffffff0077b73b0",
++    "0xfffffff0077b73c8",
++    "0xfffffff0077b7498",
++    "0xfffffff0077b7540",
++    "0xfffffff0077b75f4",
++    "0xfffffff0077b7674",
++    "0xfffffff0077b76f4",
++    "0xfffffff0077b7774",
++    "0xfffffff0077b7780",
++    "0xfffffff0077b778c",
++    "0xfffffff0077b7ad4",
++    "0xfffffff0077b7b24",
++    "0xfffffff0077b7c48",
++    "0xfffffff0077b7c5c",
++    "0xfffffff0077b7c70",
++    "0xfffffff0077b7cd8",
++    "0xfffffff0077b7ce4",
++    "0xfffffff0077b7f58",
++    "0xfffffff0077b7f64",
++    "0xfffffff0077b7fdc",
++    "0xfffffff0077d0bb0",
++    "0xfffffff0077dea44",
++    "0xfffffff0077dea28",
++    "0xfffffff0077df5ac",
++    "0xfffffff0077dffe0",
++    "0xfffffff0077e0bc8",
++    "0xfffffff0077e0e38",
++    "0xfffffff0077e0e40",
++    "0xfffffff0077ded30",
++    "0xfffffff0077df3f4",
++    "0xfffffff0077e0c34",
++    "0xfffffff0077e20f0",
++    "0xfffffff0077e20f8",
++    "0xfffffff0077e2140",
++    "0xfffffff0077e2194",
++    "0xfffffff0077e21dc",
++    "0xfffffff0077e21e4",
++    "0xfffffff0077e0f74",
++    "0xfffffff0077e0f80",
++    "0xfffffff0077e0f8c",
++    "0xfffffff0077e1578",
++    "0xfffffff0077e1584",
++    "0xfffffff0077e1604",
++    "0xfffffff0077e21ec",
++    "0xfffffff00617d928",
++    "0xfffffff00617d9bc",
++    "0xfffffff00617da8c",
++    "0xfffffff00617db10",
++    "0xfffffff00617d978",
++    "0xfffffff00617da04",
++    "0xfffffff00617dad4",
++    "0xfffffff0077785e0",
++    "0xfffffff00617ed40",
++    "0xfffffff0077785e0",
++    "0xfffffff00617ba9c",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0061804c4",
++    "0xfffffff006180674",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff00617de50",
++    "0xfffffff006181b08",
++    "0xfffffff006181f90",
++    "0xfffffff006182518",
++    "0xfffffff006182734",
++    "0xfffffff0077785e0",
++    "0xfffffff00617e294",
++    "0xfffffff006187fdc",
++    "0xfffffff0077785e0",
++    "0xfffffff006188818",
++    "0xfffffff00618285c",
++    "0xfffffff006181f14",
++    "0xfffffff006181e4c",
++    "0xfffffff00617de78",
++    "0xfffffff00617de80",
++    "0xfffffff00617e434",
++    "0xfffffff00617e43c",
++    "0xfffffff00617e47c",
++    "0xfffffff00617e4b0",
++    "0xfffffff00617de88",
++    "0xfffffff00617e3f4",
++    "0xfffffff00617e430",
++    "0xfffffff006180860",
++    "0xfffffff0061808b0",
++    "0xfffffff006180b24",
++    "0xfffffff006180a24",
++    "0xfffffff006180cb0",
++    "0xfffffff006181428",
++    "0xfffffff006185c9c",
++    "0xfffffff00617e534",
++    "0xfffffff00617bc84",
++    "0xfffffff00617e544",
++    "0xfffffff00617e8b8",
++    "0xfffffff0077785e0",
++    "0xfffffff00617eb10",
++    "0xfffffff00617eb40",
++    "0xfffffff00617eb4c",
++    "0xfffffff006187cdc",
++    "0xfffffff00618880c",
++    "0xfffffff00617ed2c"
++   ]
++  },
++  "AppleUSBXDCI": {
++   "kext_header": "0xfffffff00556d8c0",
++   "gMetaClass": "0xfffffff007b29010",
++   "super": "IOUSBDeviceController",
++   "instance_size": "0x2440",
++   "vtable": "0xfffffff006ef3700",
++   "slot_count": 267,
++   "pure_slots": [
++    179,
++    255,
++    256,
++    257,
++    258,
++    264,
++    265
++   ],
++   "slots": [
++    "0xfffffff0065420d8",
++    "0xfffffff0065420dc",
++    "0xfffffff00774e018",
++    "0xfffffff00774e02c",
++    "0xfffffff00774e034",
++    "0xfffffff00774e044",
++    "0xfffffff00774e054",
++    "0xfffffff0065420e0",
++    "0xfffffff00774b56c",
++    "0xfffffff00774e178",
++    "0xfffffff00774e1fc",
++    "0xfffffff00774e20c",
++    "0xfffffff007795ba0",
++    "0xfffffff00774e2cc",
++    "0xfffffff0065439ac",
++    "0xfffffff0077acbcc",
++    "0xfffffff0077acd48",
++    "0xfffffff0077acec4",
++    "0xfffffff0077ad040",
++    "0xfffffff0077ad0c0",
++    "0xfffffff0077ad140",
++    "0xfffffff00654214c",
++    "0xfffffff0077ad49c",
++    "0xfffffff0077ad5b8",
++    "0xfffffff0077ad798",
++    "0xfffffff0077ad7fc",
++    "0xfffffff0077ad860",
++    "0xfffffff0077ad8e4",
++    "0xfffffff0077ad970",
++    "0xfffffff0077ada38",
++    "0xfffffff0077adb00",
++    "0xfffffff0077adbfc",
++    "0xfffffff0077adc44",
++    "0xfffffff0077adc8c",
++    "0xfffffff0077add88",
++    "0xfffffff0077adddc",
++    "0xfffffff0077ade30",
++    "0xfffffff0077adfac",
++    "0xfffffff0077ae128",
++    "0xfffffff0077ae2a4",
++    "0xfffffff0077ae3b4",
++    "0xfffffff0077ae4c4",
++    "0xfffffff0077ae5d4",
++    "0xfffffff0077b48bc",
++    "0xfffffff006185610",
++    "0xfffffff0077ae85c",
++    "0xfffffff0077ae9b8",
++    "0xfffffff0077aead4",
++    "0xfffffff0077aeb14",
++    "0xfffffff0077aec70",
++    "0xfffffff0077aed8c",
++    "0xfffffff0077aedcc",
++    "0xfffffff0077aef0c",
++    "0xfffffff0077af04c",
++    "0xfffffff0077af1a0",
++    "0xfffffff0077af2c4",
++    "0xfffffff0077af5fc",
++    "0xfffffff0077af85c",
++    "0xfffffff0077af988",
++    "0xfffffff0077afbe8",
++    "0xfffffff0077afc88",
++    "0xfffffff0077afe64",
++    "0xfffffff0077aff20",
++    "0xfffffff0077affe8",
++    "0xfffffff0077b0144",
++    "0xfffffff0077b01d0",
++    "0xfffffff0077b02a0",
++    "0xfffffff0077b030c",
++    "0xfffffff0077b035c",
++    "0xfffffff0077b03e8",
++    "0xfffffff0077b046c",
++    "0xfffffff0077b04d8",
++    "0xfffffff0077b0a08",
++    "0xfffffff0077b0b00",
++    "0xfffffff0077b48c0",
++    "0xfffffff0077b4974",
++    "0xfffffff006543b00",
++    "0xfffffff0077b4a00",
++    "0xfffffff0077e0dd8",
++    "0xfffffff0077e21f0",
++    "0xfffffff0077b4ad8",
++    "0xfffffff0077b4bdc",
++    "0xfffffff0077b4e9c",
++    "0xfffffff0077b516c",
++    "0xfffffff0077b5174",
++    "0xfffffff0077b53a4",
++    "0xfffffff006542f30",
++    "0xfffffff006543904",
++    "0xfffffff0077b53d8",
++    "0xfffffff0077b5504",
++    "0xfffffff0077b5628",
++    "0xfffffff0077b5684",
++    "0xfffffff0077b56f0",
++    "0xfffffff0077b5708",
++    "0xfffffff0077b5728",
++    "0xfffffff0077b5730",
++    "0xfffffff0077b5914",
++    "0xfffffff0077b5d18",
++    "0xfffffff0077b5ed8",
++    "0xfffffff0077b5f3c",
++    "0xfffffff0077b5f48",
++    "0xfffffff0077b5f90",
++    "0xfffffff0077b5f9c",
++    "0xfffffff0077b5fa4",
++    "0xfffffff0077b5fe8",
++    "0xfffffff0077b6170",
++    "0xfffffff0077b6204",
++    "0xfffffff0077b6298",
++    "0xfffffff0077b63ac",
++    "0xfffffff0077b6740",
++    "0xfffffff0077b6af4",
++    "0xfffffff006543af8",
++    "0xfffffff0077b6b90",
++    "0xfffffff0077b6ba4",
++    "0xfffffff0077b6cc0",
++    "0xfffffff0077b6cd4",
++    "0xfffffff0077b6ce8",
++    "0xfffffff00617d860",
++    "0xfffffff0077b716c",
++    "0xfffffff0077b7210",
++    "0xfffffff0077b7218",
++    "0xfffffff0077b728c",
++    "0xfffffff0077b7308",
++    "0xfffffff0077b734c",
++    "0xfffffff0077b73b0",
++    "0xfffffff0077b73c8",
++    "0xfffffff0077b7498",
++    "0xfffffff0077b7540",
++    "0xfffffff0077b75f4",
++    "0xfffffff0077b7674",
++    "0xfffffff0077b76f4",
++    "0xfffffff0077b7774",
++    "0xfffffff0077b7780",
++    "0xfffffff0077b778c",
++    "0xfffffff0077b7ad4",
++    "0xfffffff0077b7b24",
++    "0xfffffff0077b7c48",
++    "0xfffffff0077b7c5c",
++    "0xfffffff0077b7c70",
++    "0xfffffff0077b7cd8",
++    "0xfffffff0077b7ce4",
++    "0xfffffff0077b7f58",
++    "0xfffffff0077b7f64",
++    "0xfffffff0077b7fdc",
++    "0xfffffff0077d0bb0",
++    "0xfffffff0077dea44",
++    "0xfffffff0077dea28",
++    "0xfffffff0077df5ac",
++    "0xfffffff0077dffe0",
++    "0xfffffff0077e0bc8",
++    "0xfffffff0077e0e38",
++    "0xfffffff0077e0e40",
++    "0xfffffff0077ded30",
++    "0xfffffff0077df3f4",
++    "0xfffffff0077e0c34",
++    "0xfffffff0077e20f0",
++    "0xfffffff0077e20f8",
++    "0xfffffff0077e2140",
++    "0xfffffff0077e2194",
++    "0xfffffff0077e21dc",
++    "0xfffffff0077e21e4",
++    "0xfffffff0077e0f74",
++    "0xfffffff0077e0f80",
++    "0xfffffff0077e0f8c",
++    "0xfffffff0077e1578",
++    "0xfffffff0077e1584",
++    "0xfffffff0077e1604",
++    "0xfffffff0077e21ec",
++    "0xfffffff00617d928",
++    "0xfffffff00617d9bc",
++    "0xfffffff00617da8c",
++    "0xfffffff00617db10",
++    "0xfffffff00617d978",
++    "0xfffffff00617da04",
++    "0xfffffff00617dad4",
++    "0xfffffff006551498",
++    "0xfffffff0065514c0",
++    "0xfffffff00654a898",
++    "0xfffffff00654f97c",
++    "0xfffffff0077785e0",
++    "0xfffffff00654fa80",
++    "0xfffffff00654fe20",
++    "0xfffffff00654ffd0",
++    "0xfffffff006550178",
++    "0xfffffff006550180",
++    "0xfffffff0065501b8",
++    "0xfffffff006550900",
++    "0xfffffff006546ffc",
++    "0xfffffff006547bb0",
++    "0xfffffff006549128",
++    "0xfffffff0061804c4",
++    "0xfffffff006180674",
++    "0xfffffff006550ae0",
++    "0xfffffff006550f14",
++    "0xfffffff006550f24",
++    "0xfffffff00655550c",
++    "0xfffffff00654f5bc",
++    "0xfffffff0065521e4",
++    "0xfffffff006555874",
++    "0xfffffff00655111c",
++    "0xfffffff00617e294",
++    "0xfffffff006552798",
++    "0xfffffff006555a24",
++    "0xfffffff006555ef0",
++    "0xfffffff00618285c",
++    "0xfffffff006181f14",
++    "0xfffffff006181e4c",
++    "0xfffffff006555f08",
++    "0xfffffff006555f1c",
++    "0xfffffff00617e434",
++    "0xfffffff00617e43c",
++    "0xfffffff00617e47c",
++    "0xfffffff00617e4b0",
++    "0xfffffff006555f24",
++    "0xfffffff00617e3f4",
++    "0xfffffff00655604c",
++    "0xfffffff006180860",
++    "0xfffffff0061808b0",
++    "0xfffffff006180b24",
++    "0xfffffff006180a24",
++    "0xfffffff006180cb0",
++    "0xfffffff006181428",
++    "0xfffffff006185c9c",
++    "0xfffffff00617e534",
++    "0xfffffff00617bc84",
++    "0xfffffff00617e544",
++    "0xfffffff00617e8b8",
++    "0xfffffff00654451c",
++    "0xfffffff00617eb10",
++    "0xfffffff00617eb40",
++    "0xfffffff00617eb4c",
++    "0xfffffff006187cdc",
++    "0xfffffff0065560cc",
++    "0xfffffff006556040",
++    "0xfffffff006551d50",
++    "0xfffffff006551d78",
++    "0xfffffff006551dac",
++    "0xfffffff006551dd0",
++    "0xfffffff006551df4",
++    "0xfffffff00654e0cc",
++    "0xfffffff00654eeb8",
++    "0xfffffff006549144",
++    "0xfffffff006553ad4",
++    "0xfffffff006554244",
++    "0xfffffff006543be0",
++    "0xfffffff006543fe8",
++    "0xfffffff006543b64",
++    "0xfffffff006543b50",
++    "0xfffffff006543b9c",
++    "0xfffffff006543b78",
++    "0xfffffff006543bc0",
++    "0xfffffff006543b70",
++    "0xfffffff006543b5c",
++    "0xfffffff006543bb0",
++    "0xfffffff006543b8c",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff00654ce0c",
++    "0xfffffff00654ce24",
++    "0xfffffff00654d1d8",
++    "0xfffffff00654db54",
++    "0xfffffff00654dbd4",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff00654df68"
++   ],
++   "overrides_of_IOUSBDeviceController": [
++    0,
++    1,
++    7,
++    14,
++    21,
++    76,
++    86,
++    87,
++    111,
++    175,
++    176,
++    177,
++    178,
++    180,
++    181,
++    182,
++    183,
++    184,
++    185,
++    186,
++    187,
++    188,
++    189,
++    192,
++    193,
++    194,
++    195,
++    196,
++    197,
++    198,
++    199,
++    201,
++    202,
++    203,
++    207,
++    208,
++    213,
++    215,
++    227,
++    232,
++    233
++   ],
++   "new_slots": [
++    234,
++    235,
++    236,
++    237,
++    238,
++    239,
++    240,
++    241,
++    242,
++    243,
++    244,
++    245,
++    246,
++    247,
++    248,
++    249,
++    250,
++    251,
++    252,
++    253,
++    254,
++    255,
++    256,
++    257,
++    258,
++    259,
++    260,
++    261,
++    262,
++    263,
++    264,
++    265,
++    266
++   ]
++  },
++  "AppleT8011USBXDCI": {
++   "kext_header": "0xfffffff005576140",
++   "gMetaClass": "0xfffffff007b29198",
++   "super": "AppleUSBXDCI",
++   "instance_size": "0x2478",
++   "vtable": "0xfffffff006ef4980",
++   "slot_count": 268,
++   "pure_slots": [],
++   "slots": [
++    "0xfffffff00655a07c",
++    "0xfffffff00655a080",
++    "0xfffffff00774e018",
++    "0xfffffff00774e02c",
++    "0xfffffff00774e034",
++    "0xfffffff00774e044",
++    "0xfffffff00774e054",
++    "0xfffffff00655a0c4",
++    "0xfffffff00774b56c",
++    "0xfffffff00774e178",
++    "0xfffffff00774e1fc",
++    "0xfffffff00774e20c",
++    "0xfffffff007795ba0",
++    "0xfffffff00774e2cc",
++    "0xfffffff00655a9b0",
++    "0xfffffff0077acbcc",
++    "0xfffffff0077acd48",
++    "0xfffffff0077acec4",
++    "0xfffffff0077ad040",
++    "0xfffffff0077ad0c0",
++    "0xfffffff0077ad140",
++    "0xfffffff00654214c",
++    "0xfffffff0077ad49c",
++    "0xfffffff0077ad5b8",
++    "0xfffffff0077ad798",
++    "0xfffffff0077ad7fc",
++    "0xfffffff0077ad860",
++    "0xfffffff0077ad8e4",
++    "0xfffffff0077ad970",
++    "0xfffffff0077ada38",
++    "0xfffffff0077adb00",
++    "0xfffffff0077adbfc",
++    "0xfffffff0077adc44",
++    "0xfffffff0077adc8c",
++    "0xfffffff0077add88",
++    "0xfffffff0077adddc",
++    "0xfffffff0077ade30",
++    "0xfffffff0077adfac",
++    "0xfffffff0077ae128",
++    "0xfffffff0077ae2a4",
++    "0xfffffff0077ae3b4",
++    "0xfffffff0077ae4c4",
++    "0xfffffff0077ae5d4",
++    "0xfffffff0077b48bc",
++    "0xfffffff006185610",
++    "0xfffffff0077ae85c",
++    "0xfffffff0077ae9b8",
++    "0xfffffff0077aead4",
++    "0xfffffff0077aeb14",
++    "0xfffffff0077aec70",
++    "0xfffffff0077aed8c",
++    "0xfffffff0077aedcc",
++    "0xfffffff0077aef0c",
++    "0xfffffff0077af04c",
++    "0xfffffff0077af1a0",
++    "0xfffffff0077af2c4",
++    "0xfffffff0077af5fc",
++    "0xfffffff0077af85c",
++    "0xfffffff0077af988",
++    "0xfffffff0077afbe8",
++    "0xfffffff0077afc88",
++    "0xfffffff0077afe64",
++    "0xfffffff0077aff20",
++    "0xfffffff0077affe8",
++    "0xfffffff0077b0144",
++    "0xfffffff0077b01d0",
++    "0xfffffff0077b02a0",
++    "0xfffffff0077b030c",
++    "0xfffffff0077b035c",
++    "0xfffffff0077b03e8",
++    "0xfffffff0077b046c",
++    "0xfffffff0077b04d8",
++    "0xfffffff0077b0a08",
++    "0xfffffff0077b0b00",
++    "0xfffffff0077b48c0",
++    "0xfffffff0077b4974",
++    "0xfffffff006543b00",
++    "0xfffffff0077b4a00",
++    "0xfffffff0077e0dd8",
++    "0xfffffff0077e21f0",
++    "0xfffffff0077b4ad8",
++    "0xfffffff0077b4bdc",
++    "0xfffffff0077b4e9c",
++    "0xfffffff0077b516c",
++    "0xfffffff0077b5174",
++    "0xfffffff0077b53a4",
++    "0xfffffff00655a1f0",
++    "0xfffffff006543904",
++    "0xfffffff0077b53d8",
++    "0xfffffff0077b5504",
++    "0xfffffff0077b5628",
++    "0xfffffff0077b5684",
++    "0xfffffff0077b56f0",
++    "0xfffffff0077b5708",
++    "0xfffffff0077b5728",
++    "0xfffffff0077b5730",
++    "0xfffffff0077b5914",
++    "0xfffffff0077b5d18",
++    "0xfffffff0077b5ed8",
++    "0xfffffff0077b5f3c",
++    "0xfffffff0077b5f48",
++    "0xfffffff0077b5f90",
++    "0xfffffff0077b5f9c",
++    "0xfffffff0077b5fa4",
++    "0xfffffff0077b5fe8",
++    "0xfffffff0077b6170",
++    "0xfffffff0077b6204",
++    "0xfffffff0077b6298",
++    "0xfffffff0077b63ac",
++    "0xfffffff0077b6740",
++    "0xfffffff0077b6af4",
++    "0xfffffff006543af8",
++    "0xfffffff0077b6b90",
++    "0xfffffff0077b6ba4",
++    "0xfffffff0077b6cc0",
++    "0xfffffff0077b6cd4",
++    "0xfffffff0077b6ce8",
++    "0xfffffff00617d860",
++    "0xfffffff0077b716c",
++    "0xfffffff0077b7210",
++    "0xfffffff0077b7218",
++    "0xfffffff0077b728c",
++    "0xfffffff0077b7308",
++    "0xfffffff0077b734c",
++    "0xfffffff0077b73b0",
++    "0xfffffff0077b73c8",
++    "0xfffffff0077b7498",
++    "0xfffffff0077b7540",
++    "0xfffffff0077b75f4",
++    "0xfffffff0077b7674",
++    "0xfffffff0077b76f4",
++    "0xfffffff0077b7774",
++    "0xfffffff00655aab4",
++    "0xfffffff0077b778c",
++    "0xfffffff0077b7ad4",
++    "0xfffffff0077b7b24",
++    "0xfffffff0077b7c48",
++    "0xfffffff0077b7c5c",
++    "0xfffffff0077b7c70",
++    "0xfffffff0077b7cd8",
++    "0xfffffff0077b7ce4",
++    "0xfffffff0077b7f58",
++    "0xfffffff0077b7f64",
++    "0xfffffff0077b7fdc",
++    "0xfffffff0077d0bb0",
++    "0xfffffff0077dea44",
++    "0xfffffff0077dea28",
++    "0xfffffff0077df5ac",
++    "0xfffffff0077dffe0",
++    "0xfffffff0077e0bc8",
++    "0xfffffff0077e0e38",
++    "0xfffffff0077e0e40",
++    "0xfffffff0077ded30",
++    "0xfffffff0077df3f4",
++    "0xfffffff0077e0c34",
++    "0xfffffff0077e20f0",
++    "0xfffffff0077e20f8",
++    "0xfffffff0077e2140",
++    "0xfffffff0077e2194",
++    "0xfffffff0077e21dc",
++    "0xfffffff0077e21e4",
++    "0xfffffff0077e0f74",
++    "0xfffffff0077e0f80",
++    "0xfffffff0077e0f8c",
++    "0xfffffff0077e1578",
++    "0xfffffff0077e1584",
++    "0xfffffff0077e1604",
++    "0xfffffff0077e21ec",
++    "0xfffffff00617d928",
++    "0xfffffff00617d9bc",
++    "0xfffffff00617da8c",
++    "0xfffffff00617db10",
++    "0xfffffff00617d978",
++    "0xfffffff00617da04",
++    "0xfffffff00617dad4",
++    "0xfffffff006551498",
++    "0xfffffff0065514c0",
++    "0xfffffff00654a898",
++    "0xfffffff00654f97c",
++    "0xfffffff00655afb0",
++    "0xfffffff00654fa80",
++    "0xfffffff00654fe20",
++    "0xfffffff00654ffd0",
++    "0xfffffff006550178",
++    "0xfffffff006550180",
++    "0xfffffff0065501b8",
++    "0xfffffff006550900",
++    "0xfffffff006546ffc",
++    "0xfffffff006547bb0",
++    "0xfffffff006549128",
++    "0xfffffff00655bd34",
++    "0xfffffff006180674",
++    "0xfffffff006550ae0",
++    "0xfffffff006550f14",
++    "0xfffffff006550f24",
++    "0xfffffff00655550c",
++    "0xfffffff00655b004",
++    "0xfffffff00655b044",
++    "0xfffffff006555874",
++    "0xfffffff00655111c",
++    "0xfffffff00617e294",
++    "0xfffffff006552798",
++    "0xfffffff006555a24",
++    "0xfffffff006555ef0",
++    "0xfffffff00618285c",
++    "0xfffffff006181f14",
++    "0xfffffff006181e4c",
++    "0xfffffff006555f08",
++    "0xfffffff006555f1c",
++    "0xfffffff00617e434",
++    "0xfffffff00617e43c",
++    "0xfffffff00617e47c",
++    "0xfffffff00617e4b0",
++    "0xfffffff00655bb58",
++    "0xfffffff00655bba8",
++    "0xfffffff00655604c",
++    "0xfffffff006180860",
++    "0xfffffff0061808b0",
++    "0xfffffff006180b24",
++    "0xfffffff006180a24",
++    "0xfffffff006180cb0",
++    "0xfffffff006181428",
++    "0xfffffff006185c9c",
++    "0xfffffff00617e534",
++    "0xfffffff00617bc84",
++    "0xfffffff00617e544",
++    "0xfffffff00617e8b8",
++    "0xfffffff00654451c",
++    "0xfffffff00617eb10",
++    "0xfffffff00617eb40",
++    "0xfffffff00617eb4c",
++    "0xfffffff006187cdc",
++    "0xfffffff0065560cc",
++    "0xfffffff006556040",
++    "0xfffffff006551d50",
++    "0xfffffff006551d78",
++    "0xfffffff006551dac",
++    "0xfffffff006551dd0",
++    "0xfffffff006551df4",
++    "0xfffffff00654e0cc",
++    "0xfffffff00654eeb8",
++    "0xfffffff006549144",
++    "0xfffffff006553ad4",
++    "0xfffffff006554244",
++    "0xfffffff00655afec",
++    "0xfffffff006543fe8",
++    "0xfffffff006543b64",
++    "0xfffffff006543b50",
++    "0xfffffff006543b9c",
++    "0xfffffff006543b78",
++    "0xfffffff006543bc0",
++    "0xfffffff006543b70",
++    "0xfffffff006543b5c",
++    "0xfffffff006543bb0",
++    "0xfffffff006543b8c",
++    "0xfffffff00655aa4c",
++    "0xfffffff00655b2a4",
++    "0xfffffff00655b9b8",
++    "0xfffffff00655aa3c",
++    "0xfffffff00654ce0c",
++    "0xfffffff00654ce24",
++    "0xfffffff00654d1d8",
++    "0xfffffff00654db54",
++    "0xfffffff00654dbd4",
++    "0xfffffff00655bdb0",
++    "0xfffffff00655bdb4",
++    "0xfffffff00654df68",
++    "0xfffffff00655ac88"
++   ],
++   "overrides_of_AppleUSBXDCI": [
++    0,
++    1,
++    7,
++    14,
++    86,
++    132,
++    179,
++    190,
++    196,
++    197,
++    213,
++    214,
++    244,
++    255,
++    256,
++    257,
++    258,
++    264,
++    265
++   ],
++   "new_slots": [
++    267
++   ]
++  },
++  "AppleUSBHostController": {
++   "kext_header": "0xfffffff005383600",
++   "gMetaClass": "0xfffffff007af3b70",
++   "super": "0xfffffff007942cb8",
++   "instance_size": "0x4e8",
++   "vtable": "0xfffffff006dbd020",
++   "slot_count": 260,
++   "pure_slots": [
++    191,
++    192,
++    216,
++    217,
++    218,
++    219,
++    220,
++    221,
++    222,
++    223,
++    224,
++    225,
++    226,
++    227,
++    228,
++    230,
++    247,
++    248,
++    257,
++    258
++   ],
++   "slots": [
++    "0xfffffff005e16860",
++    "0xfffffff005e16864",
++    "0xfffffff00774e018",
++    "0xfffffff00774e02c",
++    "0xfffffff00774e034",
++    "0xfffffff00774e044",
++    "0xfffffff00774e054",
++    "0xfffffff005e16868",
++    "0xfffffff00774b56c",
++    "0xfffffff00774e178",
++    "0xfffffff00774e1fc",
++    "0xfffffff00774e20c",
++    "0xfffffff007795ba0",
++    "0xfffffff00774e2cc",
++    "0xfffffff005e18314",
++    "0xfffffff0077acbcc",
++    "0xfffffff0077acd48",
++    "0xfffffff0077acec4",
++    "0xfffffff0077ad040",
++    "0xfffffff0077ad0c0",
++    "0xfffffff0077ad140",
++    "0xfffffff005e168d4",
++    "0xfffffff0077ad49c",
++    "0xfffffff0077ad5b8",
++    "0xfffffff0077ad798",
++    "0xfffffff0077ad7fc",
++    "0xfffffff0077ad860",
++    "0xfffffff0077ad8e4",
++    "0xfffffff0077ad970",
++    "0xfffffff0077ada38",
++    "0xfffffff0077adb00",
++    "0xfffffff0077adbfc",
++    "0xfffffff0077adc44",
++    "0xfffffff0077adc8c",
++    "0xfffffff0077add88",
++    "0xfffffff0077adddc",
++    "0xfffffff0077ade30",
++    "0xfffffff0077adfac",
++    "0xfffffff0077ae128",
++    "0xfffffff0077ae2a4",
++    "0xfffffff0077ae3b4",
++    "0xfffffff0077ae4c4",
++    "0xfffffff0077ae5d4",
++    "0xfffffff0077b48bc",
++    "0xfffffff005e19aec",
++    "0xfffffff0077ae85c",
++    "0xfffffff0077ae9b8",
++    "0xfffffff0077aead4",
++    "0xfffffff0077aeb14",
++    "0xfffffff0077aec70",
++    "0xfffffff0077aed8c",
++    "0xfffffff0077aedcc",
++    "0xfffffff0077aef0c",
++    "0xfffffff0077af04c",
++    "0xfffffff0077af1a0",
++    "0xfffffff0077af2c4",
++    "0xfffffff0077af5fc",
++    "0xfffffff0077af85c",
++    "0xfffffff0077af988",
++    "0xfffffff0077afbe8",
++    "0xfffffff0077afc88",
++    "0xfffffff0077afe64",
++    "0xfffffff0077aff20",
++    "0xfffffff0077affe8",
++    "0xfffffff0077b0144",
++    "0xfffffff0077b01d0",
++    "0xfffffff0077b02a0",
++    "0xfffffff0077b030c",
++    "0xfffffff0077b035c",
++    "0xfffffff0077b03e8",
++    "0xfffffff0077b046c",
++    "0xfffffff0077b04d8",
++    "0xfffffff0077b0a08",
++    "0xfffffff0077b0b00",
++    "0xfffffff0077b48c0",
++    "0xfffffff0077b4974",
++    "0xfffffff0077b49dc",
++    "0xfffffff005e19430",
++    "0xfffffff0077e0dd8",
++    "0xfffffff005e1bc48",
++    "0xfffffff0077b4ad8",
++    "0xfffffff0077b4bdc",
++    "0xfffffff0077b4e9c",
++    "0xfffffff0077b516c",
++    "0xfffffff005e18474",
++    "0xfffffff0077b53a4",
++    "0xfffffff005e16b60",
++    "0xfffffff005e17b78",
++    "0xfffffff005e1966c",
++    "0xfffffff005e1999c",
++    "0xfffffff0077b5628",
++    "0xfffffff005e1987c",
++    "0xfffffff005e19a70",
++    "0xfffffff005e1991c",
++    "0xfffffff005e17b34",
++    "0xfffffff0077b5730",
++    "0xfffffff0077b5914",
++    "0xfffffff0077b5d18",
++    "0xfffffff0077b5ed8",
++    "0xfffffff0077b5f3c",
++    "0xfffffff0077b5f48",
++    "0xfffffff005e1a65c",
++    "0xfffffff0077b5f9c",
++    "0xfffffff0077b5fa4",
++    "0xfffffff0077b5fe8",
++    "0xfffffff0077b6170",
++    "0xfffffff0077b6204",
++    "0xfffffff0077b6298",
++    "0xfffffff0077b63ac",
++    "0xfffffff0077b6740",
++    "0xfffffff0077b6af4",
++    "0xfffffff005e1846c",
++    "0xfffffff0077b6b90",
++    "0xfffffff0077b6ba4",
++    "0xfffffff0077b6cc0",
++    "0xfffffff0077b6cd4",
++    "0xfffffff0077b6ce8",
++    "0xfffffff0077b6e04",
++    "0xfffffff0077b716c",
++    "0xfffffff0077b7210",
++    "0xfffffff0077b7218",
++    "0xfffffff0077b728c",
++    "0xfffffff0077b7308",
++    "0xfffffff0077b734c",
++    "0xfffffff0077b73b0",
++    "0xfffffff0077b73c8",
++    "0xfffffff0077b7498",
++    "0xfffffff0077b7540",
++    "0xfffffff0077b75f4",
++    "0xfffffff0077b7674",
++    "0xfffffff0077b76f4",
++    "0xfffffff0077b7774",
++    "0xfffffff005e193fc",
++    "0xfffffff0077b778c",
++    "0xfffffff0077b7ad4",
++    "0xfffffff0077b7b24",
++    "0xfffffff0077b7c48",
++    "0xfffffff0077b7c5c",
++    "0xfffffff0077b7c70",
++    "0xfffffff0077b7cd8",
++    "0xfffffff0077b7ce4",
++    "0xfffffff0077b7f58",
++    "0xfffffff0077b7f64",
++    "0xfffffff0077b7fdc",
++    "0xfffffff0077d0bb0",
++    "0xfffffff005e1b1bc",
++    "0xfffffff0077dea28",
++    "0xfffffff0077df5ac",
++    "0xfffffff0077dffe0",
++    "0xfffffff0077e0bc8",
++    "0xfffffff0077e0e38",
++    "0xfffffff0077e0e40",
++    "0xfffffff0077ded30",
++    "0xfffffff0077df3f4",
++    "0xfffffff0077e0c34",
++    "0xfffffff005e1ab80",
++    "0xfffffff005e1b5e0",
++    "0xfffffff0077e2140",
++    "0xfffffff0077e2194",
++    "0xfffffff0077e21dc",
++    "0xfffffff005e1b29c",
++    "0xfffffff0077e0f74",
++    "0xfffffff0077e0f80",
++    "0xfffffff0077e0f8c",
++    "0xfffffff0077e1578",
++    "0xfffffff0077e1584",
++    "0xfffffff0077e1604",
++    "0xfffffff0077e21ec",
++    "0xfffffff005e1b8cc",
++    "0xfffffff005e1980c",
++    "0xfffffff005e19a10",
++    "0xfffffff005e19fa0",
++    "0xfffffff005e1a154",
++    "0xfffffff005e19544",
++    "0xfffffff005e195cc",
++    "0xfffffff005e17dc8",
++    "0xfffffff005e17fcc",
++    "0xfffffff005e18124",
++    "0xfffffff005e1c3f0",
++    "0xfffffff005e21978",
++    "0xfffffff005e1acd8",
++    "0xfffffff005e1b574",
++    "0xfffffff005e1c2fc",
++    "0xfffffff005e1c390",
++    "0xfffffff005e1c430",
++    "0xfffffff005e1b25c",
++    "0xfffffff005e1cfbc",
++    "0xfffffff005e1cff8",
++    "0xfffffff005e1d5ac",
++    "0xfffffff005e1a8cc",
++    "0xfffffff005e1a90c",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff005e1aa84",
++    "0xfffffff005e1aa8c",
++    "0xfffffff005e1aae4",
++    "0xfffffff005e1ab3c",
++    "0xfffffff005e1aadc",
++    "0xfffffff005e1ab30",
++    "0xfffffff005e1ab78",
++    "0xfffffff005e1d774",
++    "0xfffffff005e1de40",
++    "0xfffffff005e1e190",
++    "0xfffffff005e1e4f4",
++    "0xfffffff005e1e814",
++    "0xfffffff005e1eaf8",
++    "0xfffffff005e1eddc",
++    "0xfffffff005e1f0e4",
++    "0xfffffff005e1f404",
++    "0xfffffff005e1f6e8",
++    "0xfffffff005e1f9cc",
++    "0xfffffff005e1fd28",
++    "0xfffffff005e20090",
++    "0xfffffff005e203d4",
++    "0xfffffff005e20434",
++    "0xfffffff005e20484",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff005e21814",
++    "0xfffffff0077785e0",
++    "0xfffffff005e218c0",
++    "0xfffffff005e1b8d4",
++    "0xfffffff005e1bb04",
++    "0xfffffff005e204f8",
++    "0xfffffff005e20500",
++    "0xfffffff005e206d0",
++    "0xfffffff005e218d8",
++    "0xfffffff005e2192c",
++    "0xfffffff005e21984",
++    "0xfffffff005e21994",
++    "0xfffffff005e20558",
++    "0xfffffff005e20760",
++    "0xfffffff005e21920",
++    "0xfffffff005e2196c",
++    "0xfffffff005e2097c",
++    "0xfffffff005e20b54",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff005e2109c",
++    "0xfffffff005e2123c",
++    "0xfffffff005e21324",
++    "0xfffffff005e217c0",
++    "0xfffffff005e204f0",
++    "0xfffffff005e20c2c",
++    "0xfffffff005e20cc0",
++    "0xfffffff005e20f1c",
++    "0xfffffff0077785e0",
++    "0xfffffff0077785e0",
++    "0xfffffff005e20f9c"
++   ]
++  },
++  "AppleUSBXHCI": {
++   "kext_header": "0xfffffff0053a5cc0",
++   "gMetaClass": "0xfffffff007af5468",
++   "super": "AppleUSBHostController",
++   "instance_size": "0xe48",
++   "vtable": "0xfffffff006dd4d38",
++   "slot_count": 299,
++   "pure_slots": [],
++   "slots": [
++    "0xfffffff005ebdb84",
++    "0xfffffff005ebdb88",
++    "0xfffffff00774e018",
++    "0xfffffff00774e02c",
++    "0xfffffff00774e034",
++    "0xfffffff00774e044",
++    "0xfffffff00774e054",
++    "0xfffffff005ebdbcc",
++    "0xfffffff00774b56c",
++    "0xfffffff00774e178",
++    "0xfffffff00774e1fc",
++    "0xfffffff00774e20c",
++    "0xfffffff007795ba0",
++    "0xfffffff00774e2cc",
++    "0xfffffff005ec0808",
++    "0xfffffff0077acbcc",
++    "0xfffffff0077acd48",
++    "0xfffffff0077acec4",
++    "0xfffffff0077ad040",
++    "0xfffffff0077ad0c0",
++    "0xfffffff0077ad140",
++    "0xfffffff005ebdc24",
++    "0xfffffff0077ad49c",
++    "0xfffffff0077ad5b8",
++    "0xfffffff0077ad798",
++    "0xfffffff0077ad7fc",
++    "0xfffffff0077ad860",
++    "0xfffffff0077ad8e4",
++    "0xfffffff0077ad970",
++    "0xfffffff0077ada38",
++    "0xfffffff0077adb00",
++    "0xfffffff0077adbfc",
++    "0xfffffff0077adc44",
++    "0xfffffff0077adc8c",
++    "0xfffffff0077add88",
++    "0xfffffff0077adddc",
++    "0xfffffff0077ade30",
++    "0xfffffff0077adfac",
++    "0xfffffff0077ae128",
++    "0xfffffff0077ae2a4",
++    "0xfffffff0077ae3b4",
++    "0xfffffff0077ae4c4",
++    "0xfffffff0077ae5d4",
++    "0xfffffff0077b48bc",
++    "0xfffffff005e19aec",
++    "0xfffffff0077ae85c",
++    "0xfffffff0077ae9b8",
++    "0xfffffff0077aead4",
++    "0xfffffff0077aeb14",
++    "0xfffffff0077aec70",
++    "0xfffffff0077aed8c",
++    "0xfffffff0077aedcc",
++    "0xfffffff0077aef0c",
++    "0xfffffff0077af04c",
++    "0xfffffff0077af1a0",
++    "0xfffffff0077af2c4",
++    "0xfffffff0077af5fc",
++    "0xfffffff0077af85c",
++    "0xfffffff0077af988",
++    "0xfffffff0077afbe8",
++    "0xfffffff0077afc88",
++    "0xfffffff0077afe64",
++    "0xfffffff0077aff20",
++    "0xfffffff0077affe8",
++    "0xfffffff0077b0144",
++    "0xfffffff0077b01d0",
++    "0xfffffff0077b02a0",
++    "0xfffffff0077b030c",
++    "0xfffffff0077b035c",
++    "0xfffffff0077b03e8",
++    "0xfffffff0077b046c",
++    "0xfffffff0077b04d8",
++    "0xfffffff0077b0a08",
++    "0xfffffff0077b0b00",
++    "0xfffffff0077b48c0",
++    "0xfffffff0077b4974",
++    "0xfffffff0077b49dc",
++    "0xfffffff005e19430",
++    "0xfffffff0077e0dd8",
++    "0xfffffff005e1bc48",
++    "0xfffffff0077b4ad8",
++    "0xfffffff0077b4bdc",
++    "0xfffffff0077b4e9c",
++    "0xfffffff0077b516c",
++    "0xfffffff005e18474",
++    "0xfffffff0077b53a4",
++    "0xfffffff005ebdc60",
++    "0xfffffff005e17b78",
++    "0xfffffff005e1966c",
++    "0xfffffff005e1999c",
++    "0xfffffff0077b5628",
++    "0xfffffff005e1987c",
++    "0xfffffff005e19a70",
++    "0xfffffff005e1991c",
++    "0xfffffff005e17b34",
++    "0xfffffff0077b5730",
++    "0xfffffff0077b5914",
++    "0xfffffff0077b5d18",
++    "0xfffffff0077b5ed8",
++    "0xfffffff0077b5f3c",
++    "0xfffffff0077b5f48",
++    "0xfffffff005e1a65c",
++    "0xfffffff0077b5f9c",
++    "0xfffffff0077b5fa4",
++    "0xfffffff0077b5fe8",
++    "0xfffffff0077b6170",
++    "0xfffffff0077b6204",
++    "0xfffffff0077b6298",
++    "0xfffffff0077b63ac",
++    "0xfffffff0077b6740",
++    "0xfffffff0077b6af4",
++    "0xfffffff005e1846c",
++    "0xfffffff0077b6b90",
++    "0xfffffff0077b6ba4",
++    "0xfffffff0077b6cc0",
++    "0xfffffff0077b6cd4",
++    "0xfffffff0077b6ce8",
++    "0xfffffff0077b6e04",
++    "0xfffffff0077b716c",
++    "0xfffffff0077b7210",
++    "0xfffffff0077b7218",
++    "0xfffffff0077b728c",
++    "0xfffffff0077b7308",
++    "0xfffffff0077b734c",
++    "0xfffffff0077b73b0",
++    "0xfffffff0077b73c8",
++    "0xfffffff0077b7498",
++    "0xfffffff0077b7540",
++    "0xfffffff0077b75f4",
++    "0xfffffff0077b7674",
++    "0xfffffff0077b76f4",
++    "0xfffffff0077b7774",
++    "0xfffffff005e193fc",
++    "0xfffffff0077b778c",
++    "0xfffffff005ec09a0",
++    "0xfffffff0077b7b24",
++    "0xfffffff0077b7c48",
++    "0xfffffff0077b7c5c",
++    "0xfffffff0077b7c70",
++    "0xfffffff0077b7cd8",
++    "0xfffffff0077b7ce4",
++    "0xfffffff0077b7f58",
++    "0xfffffff0077b7f64",
++    "0xfffffff0077b7fdc",
++    "0xfffffff0077d0bb0",
++    "0xfffffff005e1b1bc",
++    "0xfffffff0077dea28",
++    "0xfffffff0077df5ac",
++    "0xfffffff0077dffe0",
++    "0xfffffff0077e0bc8",
++    "0xfffffff0077e0e38",
++    "0xfffffff0077e0e40",
++    "0xfffffff0077ded30",
++    "0xfffffff0077df3f4",
++    "0xfffffff0077e0c34",
++    "0xfffffff005e1ab80",
++    "0xfffffff005e1b5e0",
++    "0xfffffff0077e2140",
++    "0xfffffff0077e2194",
++    "0xfffffff0077e21dc",
++    "0xfffffff005e1b29c",
++    "0xfffffff0077e0f74",
++    "0xfffffff0077e0f80",
++    "0xfffffff0077e0f8c",
++    "0xfffffff0077e1578",
++    "0xfffffff0077e1584",
++    "0xfffffff0077e1604",
++    "0xfffffff0077e21ec",
++    "0xfffffff005e1b8cc",
++    "0xfffffff005e1980c",
++    "0xfffffff005e19a10",
++    "0xfffffff005e19fa0",
++    "0xfffffff005e1a154",
++    "0xfffffff005e19544",
++    "0xfffffff005ec0458",
++    "0xfffffff005e17dc8",
++    "0xfffffff005e17fcc",
++    "0xfffffff005ec0630",
++    "0xfffffff005e1c3f0",
++    "0xfffffff005e21978",
++    "0xfffffff005ec9b10",
++    "0xfffffff005e1b574",
++    "0xfffffff005ec9b64",
++    "0xfffffff005ecac88",
++    "0xfffffff005e1c430",
++    "0xfffffff005e1b25c",
++    "0xfffffff005e1cfbc",
++    "0xfffffff005e1cff8",
++    "0xfffffff005e1d5ac",
++    "0xfffffff005e1a8cc",
++    "0xfffffff005e1a90c",
++    "0xfffffff005ec0dc4",
++    "0xfffffff005ec21c0",
++    "0xfffffff005e1aa84",
++    "0xfffffff005e1aa8c",
++    "0xfffffff005e1aae4",
++    "0xfffffff005e1ab3c",
++    "0xfffffff005ec320c",
++    "0xfffffff005ec361c",
++    "0xfffffff005e1ab78",
++    "0xfffffff005e1d774",
++    "0xfffffff005ec3abc",
++    "0xfffffff005e1e190",
++    "0xfffffff005e1e4f4",
++    "0xfffffff005e1e814",
++    "0xfffffff005e1eaf8",
++    "0xfffffff005e1eddc",
++    "0xfffffff005e1f0e4",
++    "0xfffffff005e1f404",
++    "0xfffffff005e1f6e8",
++    "0xfffffff005e1f9cc",
++    "0xfffffff005e1fd28",
++    "0xfffffff005e20090",
++    "0xfffffff005e203d4",
++    "0xfffffff005e20434",
++    "0xfffffff005e20484",
++    "0xfffffff005ec39e0",
++    "0xfffffff005ec3ea0",
++    "0xfffffff005ec484c",
++    "0xfffffff005ec49f8",
++    "0xfffffff005ec4af0",
++    "0xfffffff005ec4b70",
++    "0xfffffff005ec4d4c",
++    "0xfffffff005ec4e58",
++    "0xfffffff005ec4f14",
++    "0xfffffff005ec5844",
++    "0xfffffff005ec58f0",
++    "0xfffffff005ec5a0c",
++    "0xfffffff005ec5b24",
++    "0xfffffff005ec0cd4",
++    "0xfffffff005ec0c30",
++    "0xfffffff005ec0c40",
++    "0xfffffff005e1b8d4",
++    "0xfffffff005e1bb04",
++    "0xfffffff005ec2768",
++    "0xfffffff005e20500",
++    "0xfffffff005e206d0",
++    "0xfffffff005e218d8",
++    "0xfffffff005e2192c",
++    "0xfffffff005e21984",
++    "0xfffffff005ecf3dc",
++    "0xfffffff005e20558",
++    "0xfffffff005e20760",
++    "0xfffffff005ece24c",
++    "0xfffffff005ece790",
++    "0xfffffff005e2097c",
++    "0xfffffff005ec81e4",
++    "0xfffffff005ec5c08",
++    "0xfffffff005ec5ca0",
++    "0xfffffff005ecd38c",
++    "0xfffffff005ecd620",
++    "0xfffffff005e21324",
++    "0xfffffff005ecd6ec",
++    "0xfffffff005e204f0",
++    "0xfffffff005e20c2c",
++    "0xfffffff005e20cc0",
++    "0xfffffff005e20f1c",
++    "0xfffffff005ec0c50",
++    "0xfffffff005ec0c78",
++    "0xfffffff005e20f9c",
++    "0xfffffff005ecd76c",
++    "0xfffffff005ece160",
++    "0xfffffff005ec2700",
++    "0xfffffff005ec2734",
++    "0xfffffff005ec27f0",
++    "0xfffffff005ec5e54",
++    "0xfffffff005ec60f0",
++    "0xfffffff005ec64dc",
++    "0xfffffff005ec6500",
++    "0xfffffff005ec6b48",
++    "0xfffffff005ec6b6c",
++    "0xfffffff005ec7dc4",
++    "0xfffffff005ec7e14",
++    "0xfffffff005ec93c8",
++    "0xfffffff005ecc7c0",
++    "0xfffffff005ec0abc",
++    "0xfffffff005ec0b20",
++    "0xfffffff005ec0ba8",
++    "0xfffffff005eccf50",
++    "0xfffffff005eccf7c",
++    "0xfffffff005ecd090",
++    "0xfffffff005ecd0a0",
++    "0xfffffff005ecd0ac",
++    "0xfffffff005ecd0b0",
++    "0xfffffff005ecd360",
++    "0xfffffff005ecef2c",
++    "0xfffffff005ecf150",
++    "0xfffffff005ecf3cc",
++    "0xfffffff005ecf3d4",
++    "0xfffffff005ecf3e4",
++    "0xfffffff005ecf41c",
++    "0xfffffff005ecf424",
++    "0xfffffff005ecf42c",
++    "0xfffffff005ecf438",
++    "0xfffffff005ecf444",
++    "0xfffffff005ecf498",
++    "0xfffffff005ecf4ec",
++    "0xfffffff005ecf540",
++    "0xfffffff005ececf0"
++   ],
++   "overrides_of_AppleUSBHostController": [
++    0,
++    1,
++    7,
++    14,
++    21,
++    86,
++    134,
++    174,
++    177,
++    180,
++    182,
++    183,
++    191,
++    192,
++    197,
++    198,
++    201,
++    216,
++    217,
++    218,
++    219,
++    220,
++    221,
++    222,
++    223,
++    224,
++    225,
++    226,
++    227,
++    228,
++    229,
++    230,
++    231,
++    234,
++    240,
++    243,
++    244,
++    246,
++    247,
++    248,
++    249,
++    250,
++    252,
++    257,
++    258
++   ],
++   "new_slots": [
++    260,
++    261,
++    262,
++    263,
++    264,
++    265,
++    266,
++    267,
++    268,
++    269,
++    270,
++    271,
++    272,
++    273,
++    274,
++    275,
++    276,
++    277,
++    278,
++    279,
++    280,
++    281,
++    282,
++    283,
++    284,
++    285,
++    286,
++    287,
++    288,
++    289,
++    290,
++    291,
++    292,
++    293,
++    294,
++    295,
++    296,
++    297,
++    298
++   ]
++  },
++  "AppleNubT8011USBXHCI": {
++   "kext_header": "0xfffffff0053b8680",
++   "gMetaClass": "0xfffffff007af6068",
++   "super": "AppleUSBXHCI",
++   "instance_size": "0xe68",
++   "vtable": "0xfffffff006de8b98",
++   "slot_count": 301,
++   "pure_slots": [],
++   "slots": [
++    "0xfffffff005f1a31c",
++    "0xfffffff005f1a320",
++    "0xfffffff00774e018",
++    "0xfffffff00774e02c",
++    "0xfffffff00774e034",
++    "0xfffffff00774e044",
++    "0xfffffff00774e054",
++    "0xfffffff005f1a364",
++    "0xfffffff00774b56c",
++    "0xfffffff00774e178",
++    "0xfffffff00774e1fc",
++    "0xfffffff00774e20c",
++    "0xfffffff007795ba0",
++    "0xfffffff00774e2cc",
++    "0xfffffff005f1a658",
++    "0xfffffff0077acbcc",
++    "0xfffffff0077acd48",
++    "0xfffffff0077acec4",
++    "0xfffffff0077ad040",
++    "0xfffffff0077ad0c0",
++    "0xfffffff0077ad140",
++    "0xfffffff005ebdc24",
++    "0xfffffff0077ad49c",
++    "0xfffffff0077ad5b8",
++    "0xfffffff0077ad798",
++    "0xfffffff0077ad7fc",
++    "0xfffffff0077ad860",
++    "0xfffffff0077ad8e4",
++    "0xfffffff0077ad970",
++    "0xfffffff0077ada38",
++    "0xfffffff0077adb00",
++    "0xfffffff0077adbfc",
++    "0xfffffff0077adc44",
++    "0xfffffff0077adc8c",
++    "0xfffffff0077add88",
++    "0xfffffff0077adddc",
++    "0xfffffff0077ade30",
++    "0xfffffff0077adfac",
++    "0xfffffff0077ae128",
++    "0xfffffff0077ae2a4",
++    "0xfffffff0077ae3b4",
++    "0xfffffff0077ae4c4",
++    "0xfffffff0077ae5d4",
++    "0xfffffff0077b48bc",
++    "0xfffffff005e19aec",
++    "0xfffffff0077ae85c",
++    "0xfffffff0077ae9b8",
++    "0xfffffff0077aead4",
++    "0xfffffff0077aeb14",
++    "0xfffffff0077aec70",
++    "0xfffffff0077aed8c",
++    "0xfffffff0077aedcc",
++    "0xfffffff0077aef0c",
++    "0xfffffff0077af04c",
++    "0xfffffff0077af1a0",
++    "0xfffffff0077af2c4",
++    "0xfffffff0077af5fc",
++    "0xfffffff0077af85c",
++    "0xfffffff0077af988",
++    "0xfffffff0077afbe8",
++    "0xfffffff0077afc88",
++    "0xfffffff0077afe64",
++    "0xfffffff0077aff20",
++    "0xfffffff0077affe8",
++    "0xfffffff0077b0144",
++    "0xfffffff0077b01d0",
++    "0xfffffff0077b02a0",
++    "0xfffffff0077b030c",
++    "0xfffffff0077b035c",
++    "0xfffffff0077b03e8",
++    "0xfffffff0077b046c",
++    "0xfffffff0077b04d8",
++    "0xfffffff0077b0a08",
++    "0xfffffff0077b0b00",
++    "0xfffffff0077b48c0",
++    "0xfffffff0077b4974",
++    "0xfffffff0077b49dc",
++    "0xfffffff005e19430",
++    "0xfffffff0077e0dd8",
++    "0xfffffff005e1bc48",
++    "0xfffffff0077b4ad8",
++    "0xfffffff0077b4bdc",
++    "0xfffffff0077b4e9c",
++    "0xfffffff0077b516c",
++    "0xfffffff005e18474",
++    "0xfffffff0077b53a4",
++    "0xfffffff005f1a490",
++    "0xfffffff005e17b78",
++    "0xfffffff005e1966c",
++    "0xfffffff005e1999c",
++    "0xfffffff0077b5628",
++    "0xfffffff005e1987c",
++    "0xfffffff005e19a70",
++    "0xfffffff005e1991c",
++    "0xfffffff005e17b34",
++    "0xfffffff0077b5730",
++    "0xfffffff0077b5914",
++    "0xfffffff0077b5d18",
++    "0xfffffff0077b5ed8",
++    "0xfffffff0077b5f3c",
++    "0xfffffff0077b5f48",
++    "0xfffffff005e1a65c",
++    "0xfffffff0077b5f9c",
++    "0xfffffff0077b5fa4",
++    "0xfffffff0077b5fe8",
++    "0xfffffff0077b6170",
++    "0xfffffff0077b6204",
++    "0xfffffff0077b6298",
++    "0xfffffff0077b63ac",
++    "0xfffffff0077b6740",
++    "0xfffffff0077b6af4",
++    "0xfffffff005e1846c",
++    "0xfffffff0077b6b90",
++    "0xfffffff0077b6ba4",
++    "0xfffffff0077b6cc0",
++    "0xfffffff0077b6cd4",
++    "0xfffffff0077b6ce8",
++    "0xfffffff0077b6e04",
++    "0xfffffff0077b716c",
++    "0xfffffff0077b7210",
++    "0xfffffff0077b7218",
++    "0xfffffff0077b728c",
++    "0xfffffff0077b7308",
++    "0xfffffff0077b734c",
++    "0xfffffff0077b73b0",
++    "0xfffffff0077b73c8",
++    "0xfffffff0077b7498",
++    "0xfffffff0077b7540",
++    "0xfffffff0077b75f4",
++    "0xfffffff0077b7674",
++    "0xfffffff0077b76f4",
++    "0xfffffff0077b7774",
++    "0xfffffff005f1a6e0",
++    "0xfffffff0077b778c",
++    "0xfffffff005ec09a0",
++    "0xfffffff0077b7b24",
++    "0xfffffff0077b7c48",
++    "0xfffffff0077b7c5c",
++    "0xfffffff0077b7c70",
++    "0xfffffff0077b7cd8",
++    "0xfffffff0077b7ce4",
++    "0xfffffff0077b7f58",
++    "0xfffffff0077b7f64",
++    "0xfffffff0077b7fdc",
++    "0xfffffff0077d0bb0",
++    "0xfffffff005e1b1bc",
++    "0xfffffff0077dea28",
++    "0xfffffff0077df5ac",
++    "0xfffffff0077dffe0",
++    "0xfffffff0077e0bc8",
++    "0xfffffff0077e0e38",
++    "0xfffffff0077e0e40",
++    "0xfffffff0077ded30",
++    "0xfffffff0077df3f4",
++    "0xfffffff0077e0c34",
++    "0xfffffff005e1ab80",
++    "0xfffffff005e1b5e0",
++    "0xfffffff0077e2140",
++    "0xfffffff0077e2194",
++    "0xfffffff0077e21dc",
++    "0xfffffff005e1b29c",
++    "0xfffffff0077e0f74",
++    "0xfffffff0077e0f80",
++    "0xfffffff0077e0f8c",
++    "0xfffffff0077e1578",
++    "0xfffffff0077e1584",
++    "0xfffffff0077e1604",
++    "0xfffffff0077e21ec",
++    "0xfffffff005e1b8cc",
++    "0xfffffff005e1980c",
++    "0xfffffff005e19a10",
++    "0xfffffff005e19fa0",
++    "0xfffffff005e1a154",
++    "0xfffffff005e19544",
++    "0xfffffff005ec0458",
++    "0xfffffff005e17dc8",
++    "0xfffffff005e17fcc",
++    "0xfffffff005f1a5c0",
++    "0xfffffff005e1c3f0",
++    "0xfffffff005e21978",
++    "0xfffffff005f1aebc",
++    "0xfffffff005e1b574",
++    "0xfffffff005f1af44",
++    "0xfffffff005f1b058",
++    "0xfffffff005e1c430",
++    "0xfffffff005e1b25c",
++    "0xfffffff005e1cfbc",
++    "0xfffffff005e1cff8",
++    "0xfffffff005e1d5ac",
++    "0xfffffff005e1a8cc",
++    "0xfffffff005e1a90c",
++    "0xfffffff005ec0dc4",
++    "0xfffffff005ec21c0",
++    "0xfffffff005f1aea0",
++    "0xfffffff005e1aa8c",
++    "0xfffffff005e1aae4",
++    "0xfffffff005e1ab3c",
++    "0xfffffff005ec320c",
++    "0xfffffff005ec361c",
++    "0xfffffff005e1ab78",
++    "0xfffffff005e1d774",
++    "0xfffffff005ec3abc",
++    "0xfffffff005e1e190",
++    "0xfffffff005e1e4f4",
++    "0xfffffff005e1e814",
++    "0xfffffff005e1eaf8",
++    "0xfffffff005e1eddc",
++    "0xfffffff005e1f0e4",
++    "0xfffffff005e1f404",
++    "0xfffffff005e1f6e8",
++    "0xfffffff005e1f9cc",
++    "0xfffffff005e1fd28",
++    "0xfffffff005e20090",
++    "0xfffffff005e203d4",
++    "0xfffffff005e20434",
++    "0xfffffff005e20484",
++    "0xfffffff005ec39e0",
++    "0xfffffff005ec3ea0",
++    "0xfffffff005ec484c",
++    "0xfffffff005ec49f8",
++    "0xfffffff005ec4af0",
++    "0xfffffff005ec4b70",
++    "0xfffffff005ec4d4c",
++    "0xfffffff005ec4e58",
++    "0xfffffff005ec4f14",
++    "0xfffffff005ec5844",
++    "0xfffffff005ec58f0",
++    "0xfffffff005ec5a0c",
++    "0xfffffff005ec5b24",
++    "0xfffffff005ec0cd4",
++    "0xfffffff005ec0c30",
++    "0xfffffff005ec0c40",
++    "0xfffffff005e1b8d4",
++    "0xfffffff005e1bb04",
++    "0xfffffff005ec2768",
++    "0xfffffff005e20500",
++    "0xfffffff005e206d0",
++    "0xfffffff005e218d8",
++    "0xfffffff005e2192c",
++    "0xfffffff005e21984",
++    "0xfffffff005f1b568",
++    "0xfffffff005e20558",
++    "0xfffffff005e20760",
++    "0xfffffff005ece24c",
++    "0xfffffff005ece790",
++    "0xfffffff005e2097c",
++    "0xfffffff005ec81e4",
++    "0xfffffff005ec5c08",
++    "0xfffffff005ec5ca0",
++    "0xfffffff005ecd38c",
++    "0xfffffff005ecd620",
++    "0xfffffff005e21324",
++    "0xfffffff005ecd6ec",
++    "0xfffffff005e204f0",
++    "0xfffffff005e20c2c",
++    "0xfffffff005e20cc0",
++    "0xfffffff005e20f1c",
++    "0xfffffff005ec0c50",
++    "0xfffffff005ec0c78",
++    "0xfffffff005e20f9c",
++    "0xfffffff005ecd76c",
++    "0xfffffff005ece160",
++    "0xfffffff005ec2700",
++    "0xfffffff005ec2734",
++    "0xfffffff005ec27f0",
++    "0xfffffff005ec5e54",
++    "0xfffffff005ec60f0",
++    "0xfffffff005ec64dc",
++    "0xfffffff005ec6500",
++    "0xfffffff005ec6b48",
++    "0xfffffff005ec6b6c",
++    "0xfffffff005ec7dc4",
++    "0xfffffff005ec7e14",
++    "0xfffffff005f1a734",
++    "0xfffffff005ecc7c0",
++    "0xfffffff005ec0abc",
++    "0xfffffff005ec0b20",
++    "0xfffffff005ec0ba8",
++    "0xfffffff005eccf50",
++    "0xfffffff005eccf7c",
++    "0xfffffff005ecd090",
++    "0xfffffff005ecd0a0",
++    "0xfffffff005ecd0ac",
++    "0xfffffff005ecd0b0",
++    "0xfffffff005ecd360",
++    "0xfffffff005ecef2c",
++    "0xfffffff005ecf150",
++    "0xfffffff005ecf3cc",
++    "0xfffffff005ecf3d4",
++    "0xfffffff005f1b570",
++    "0xfffffff005f1b5a8",
++    "0xfffffff005f1b5b0",
++    "0xfffffff005f1b5b8",
++    "0xfffffff005f1b530",
++    "0xfffffff005f1b5c4",
++    "0xfffffff005f1b618",
++    "0xfffffff005f1b66c",
++    "0xfffffff005f1b6c0",
++    "0xfffffff005ececf0",
++    "0xfffffff005f1b48c",
++    "0xfffffff005f1b4dc"
++   ],
++   "overrides_of_AppleUSBXHCI": [
++    0,
++    1,
++    7,
++    14,
++    86,
++    132,
++    177,
++    180,
++    182,
++    183,
++    193,
++    240,
++    273,
++    289,
++    290,
++    291,
++    292,
++    293,
++    294,
++    295,
++    296,
++    297
++   ],
++   "new_slots": [
++    299,
++    300
++   ]
++  }
++ }
++}
+--- a/package/BootProgress.c
++++ b/package/BootProgress.c
+@@ -170,6 +170,8 @@
+ // Naming it here is what makes the plain archive path pull that archive. It returns at once and does the rest
+ // on its own thread; with no dby-torch boot argument it reads nothing and writes nothing, so calling it every
+ // boot is inert. It reports what it decided as [torch] kprintf rows and in dby_torch_status[1].
++extern void dby_usb_start(void);
++extern volatile uint32_t dby_dwc3_stats[48];
+ extern void dby_torch_start(void);
+ // The camera bring-up ladder, defined by build/dby-camera/libDbyCamera.a (scripts/build-dby-camera.py).
+ // Same shape as the torch entry: it starts a thread and reports every step as [cam] kprintf rows. Its level is
+@@ -1078,6 +1080,8 @@
+   if(signature==banner_signature)return;
+   banner_signature=signature;banner_second=now;
+   char rows[48][120];unsigned n=0;
++  snprintf(rows[n++],120,"R122 USB stage=%d id=%x irq=%u start=%u load=%x cable=%x",
++    (int)dby_dwc3_stats[0],dby_dwc3_stats[1],dby_dwc3_stats[11],dby_dwc3_stats[19],dby_dwc3_stats[21],dby_dwc3_stats[20]);
+   if(__atomic_exchange_n(&exit_lock,1,__ATOMIC_ACQUIRE))return;
+   unsigned crashes=exit_records.crashes,failed=exit_records.failed;
+   // The two latest crash records, each wrapped over up to four rows (header, then the frame-pointer backtrace); then the last exits.
+@@ -1400,6 +1404,13 @@
+       dby_torch_hook_runs=1;
+       dby_torch_start();
+     }
++    // Match the reference board's late USB publication (~25s), independent of torch.
++    static unsigned usb_started;
++    if(!usb_started && now>=25 && nprocs>0 && !ml_at_interrupt_context()) {
++      usb_started=1;
++      dby_dwc3_stats[39]=now;
++      dby_usb_start();
++    }
+     // Camera bring-up: the same rule as torch. The ladder votes MMCX, ungates CAMCC, turns on the camera rails,
+     // starts MCLK0, releases the sensor reset and initialises the CCI before its one read transaction, so it must
+     // run on a thread and after the first user process exists. One shot; it guards itself.

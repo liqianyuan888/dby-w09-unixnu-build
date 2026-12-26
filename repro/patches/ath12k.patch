@@ -1,0 +1,480 @@
+diff --git a/tools/prepare.sh b/tools/prepare.sh
+index 8ecc1da..2ef5886 100644
+--- a/tools/prepare.sh
++++ b/tools/prepare.sh
+@@ -25,6 +25,146 @@ if 'nw_mhi_pre_load' not in s:
+     s=s.replace(mark,'\t{ extern void nw_mhi_pre_load(struct mhi_controller *); nw_mhi_pre_load(mhi_cntrl); }\n'+mark,1)
+ open(p,'w').write(s)
+ PY
++
++# [bhi-diag] D1/D2/D3/D4: the boot interface's registers are read and printed around the BHI doorbell,
++# and the CPU's copy of the image is compared with the same DRAM through the uncached alias.  This
++# recipe regenerates out/mhi-src/boot.c from deps/, so the rows have to be re-applied here as well as
++# in the file itself; the two copies are byte-identical and the round's report carries the diff proof.
++# Idempotent: the marker row is the guard.
++python3 - <<'PY'
++p='out/mhi-src/boot.c'; s=open(p).read()
++if '[bhi-diag]' in s:
++    raise SystemExit(0)
++HELPER = '''
++/* [bhi-diag] Read-only snapshot of the boot interface.  The registers the board half already prints
++ * (package/DbyAth11k.c bhi_dump) plus the interface's identity, read through the MHI accessor so the
++ * driver path and the hand-written ladder are comparable line for line.  Nothing here writes a
++ * register, allocates, takes a lock or changes a return value; a register that cannot be read is
++ * counted and the row is still printed. */
++extern int dby_bhi_diag_cmp(const void *cpu, unsigned long long pa, unsigned int bytes, const char *tag);
++
++static void mhi_bhi_diag(const char *tag, struct mhi_controller *mhi_cntrl,
++			 unsigned int ms, int ret)
++{
++	void __iomem *base = mhi_cntrl->bhi;
++	struct device *dev = &mhi_cntrl->mhi_dev->dev;
++	u32 addr_low = 0, addr_high = 0, img_size = 0, status = 0, execenv = 0;
++	u32 errcode = 0, errdbg1 = 0, errdbg2 = 0, errdbg3 = 0;
++	u32 ver_minor = 0, ver_major = 0, serial = 0, numseg = 0;
++	u32 hwid[5] = { 0, 0, 0, 0, 0 };
++	int ok = 0, tries = 0, i;
++
++#define BHI_DIAG_RD(reg, var) do { tries++; if (!mhi_read_reg(mhi_cntrl, base, (reg), &(var))) ok++; } while (0)
++	BHI_DIAG_RD(BHI_IMGADDR_LOW, addr_low);
++	BHI_DIAG_RD(BHI_IMGADDR_HIGH, addr_high);
++	BHI_DIAG_RD(BHI_IMGSIZE, img_size);
++	BHI_DIAG_RD(BHI_STATUS, status);
++	BHI_DIAG_RD(BHI_EXECENV, execenv);
++	BHI_DIAG_RD(BHI_ERRCODE, errcode);
++	BHI_DIAG_RD(BHI_ERRDBG1, errdbg1);
++	BHI_DIAG_RD(BHI_ERRDBG2, errdbg2);
++	BHI_DIAG_RD(BHI_ERRDBG3, errdbg3);
++	BHI_DIAG_RD(BHI_BHIVERSION_MINOR, ver_minor);
++	BHI_DIAG_RD(BHI_BHIVERSION_MAJOR, ver_major);
++	BHI_DIAG_RD(BHI_SERIALNU, serial);
++	BHI_DIAG_RD(BHI_NUMSEG, numseg);
++	for (i = 0; i < 5; i++)
++		BHI_DIAG_RD(BHI_MSMHWID(i), hwid[i]);
++#undef BHI_DIAG_RD
++
++	dev_err(dev, "[bhi-diag] %s addr_lo=%08x addr_high=%08x size=%08x status=%08x execenv=%08x errcode=%08x ms=%u ret=%d rd=%d/%d\\n",
++		tag, addr_low, addr_high, img_size, status, execenv, errcode, ms, ret, ok, tries);
++	dev_err(dev, "[bhi-diag] %s errdbg=%08x %08x %08x (dbg1 is the written address, dbg3 the length)\\n",
++		tag, errdbg1, errdbg2, errdbg3);
++	dev_err(dev, "[bhi-diag] %s id ver_major=%08x ver_minor=%08x serial=%08x numseg=%08x msmhwid=%08x %08x %08x %08x %08x\\n",
++		tag, ver_major, ver_minor, serial, numseg, hwid[0], hwid[1], hwid[2], hwid[3], hwid[4]);
++
++	/* [bhi-dump] Raw window: the boot interface page 0x00..0xff as the endpoint's map presents it,
++	 * sixteen words a row.  Read-only and outside the wait; a failed read is counted and its slot
++	 * keeps the zero the row was cleared to, so one dead offset does not hide the rest. */
++	{
++		int w, k;
++		int win_ok = 0, win_tries = 0;
++
++		for (w = 0; w < 4; w++) {
++			u32 win[16] = { 0, };
++
++			for (k = 0; k < 16; k++) {
++				win_tries++;
++				if (!mhi_read_reg(mhi_cntrl, base, (u32)((w * 16 + k) * 4), &win[k]))
++					win_ok++;
++			}
++			dev_err(dev, "[bhi-dump] %s +%02x: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\\n",
++				tag, (unsigned int)(w * 0x40), win[0], win[1], win[2], win[3],
++				win[4], win[5], win[6], win[7], win[8], win[9], win[10], win[11],
++				win[12], win[13], win[14], win[15]);
++		}
++		dev_err(dev, "[bhi-dump] %s window rd=%d/%d (a failed read keeps its slot at 0)\\n",
++			tag, win_ok, win_tries);
++	}
++
++	/* [bhi-dump] The MHI block the boot interface belongs to, read through the same accessor the
++	 * driver's own state machine uses.  MHISTATUS is 0x48 in this tree's common.h (not 0x40). */
++	{
++		u32 mhi_cfg = 0, mhi_ctrl = 0, mhi_status = 0;
++		int mhi_ok = 0;
++
++		if (!mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHICFG, &mhi_cfg))
++			mhi_ok++;
++		if (!mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHICTRL, &mhi_ctrl))
++			mhi_ok++;
++		if (!mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHISTATUS, &mhi_status))
++			mhi_ok++;
++		dev_err(dev, "[bhi-dump] %s mhi MHICFG@%02x=%08x MHICTRL@%02x=%08x MHISTATUS@%02x=%08x rd=%d/3\\n",
++			tag, MHICFG, mhi_cfg, MHICTRL, mhi_ctrl, MHISTATUS, mhi_status, mhi_ok);
++	}
++}
++
++'''
++EDITS = [
++ ('\tu32 tx_status, session_id;\n\tint ret;\n\n\tread_lock_bh(pm_lock);\n\tif (!MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state)) {\n',
++  '\tu32 tx_status = 0xffffffffu, session_id;   /* [bhi-diag] was uninitialised on the error path */\n'
++  '\tint ret;\n'
++  '\tunsigned long t_diag0 = jiffies;   /* [bhi-diag] D4: monotonic start of the doorbell+wait */\n'
++  '\n'
++  '\t/* [bhi-diag] D3 (pre doorbell): the CPU\'s copy of the image against the same DRAM read\n'
++  '\t * through the uncached alias the endpoint reads.  Read-only and outside the MHI lock so\n'
++  '\t * nothing sleeps while it is held; the board\'s pre-doorbell civac has not run yet, which\n'
++  '\t * is exactly the state the doorbell would have found. */\n'
++  '\tdby_bhi_diag_cmp(mhi_buf->buf, (unsigned long long)mhi_buf->dma_addr,\n'
++  '\t\t\t (unsigned int)mhi_buf->len, "pre");\n'
++  '\n'
++  '\tread_lock_bh(pm_lock);\n'
++  '\tif (!MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state)) {\n'),
++ ('\tmhi_write_reg(mhi_cntrl, base, BHI_IMGTXDB, session_id);\n\tread_unlock_bh(pm_lock);\n',
++  '\tmhi_write_reg(mhi_cntrl, base, BHI_IMGTXDB, session_id);\n'
++  '\tread_unlock_bh(pm_lock);\n'
++  '\n'
++  '\t/* [bhi-diag] D1: the four registers just written, read back before the wait starts. */\n'
++  '\tmhi_bhi_diag("post-txdb", mhi_cntrl, (unsigned int)(jiffies - t_diag0), 0);\n'
++  '\t/* [bhi-diag] D3 (post doorbell): the same comparison again.  The board\'s civac ran inside\n'
++  '\t * the IMGTXDB write, so this row says whether the clean put the image in DRAM. */\n'
++  '\tdby_bhi_diag_cmp(mhi_buf->buf, (unsigned long long)mhi_buf->dma_addr,\n'
++  '\t\t\t (unsigned int)mhi_buf->len, "post");\n'),
++ ('\t\t\t   msecs_to_jiffies(mhi_cntrl->timeout_ms));\n\tif (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))\n',
++  '\t\t\t   msecs_to_jiffies(mhi_cntrl->timeout_ms));\n'
++  '\n'
++  '\t/* [bhi-diag] D1/D4: the wait is over: elapsed milliseconds, the wait result, the status the\n'
++  '\t * wait condition read and the registers as they stand now. */\n'
++  '\tdev_err(dev, "[bhi-diag] post-wait tx_status=%08x wait_ret=%d ms=%u\\n",\n'
++  '\t\ttx_status, ret, (unsigned int)(jiffies - t_diag0));\n'
++  '\tmhi_bhi_diag("post-wait", mhi_cntrl, (unsigned int)(jiffies - t_diag0), ret);\n'
++  '\n'
++  '\tif (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))\n'),
++]
++for old, new in EDITS:
++    assert s.count(old) == 1, ('bhi-diag edit mark differs', old[:60])
++    s = s.replace(old, new, 1)
++anchor = 'static int mhi_fw_load_bhi(struct mhi_controller *mhi_cntrl,\n'
++assert s.count(anchor) == 1, 'bhi-diag helper anchor'
++s = s.replace(anchor, HELPER + '\n' + anchor, 1)
++open(p,'w').write(s)
++PY
+ # The refill ring of the receive buffers is the largest user of the endpoint's DMA window; the copy of dp.h makes it 512 buffers instead of 4096.
+ # The firmware spreads those buffers over one ring per radio MAC, and the ring of the MAC that receives nothing keeps what it gets: at 2048
+ # entries it ends up holding all 512 and the other MAC stops receiving after some hundred frames. At 128 entries it can hold at most a quarter.
+@@ -148,3 +288,328 @@ python3 tools/prepare-mac80211.py --subsystem cfg80211
+ python3 tools/prepare-crypto.py
+ python3 tools/prepare-cfg80211-native.py
+ python3 tools/prepare-cfg80211-events.py
++# [bhi-size] Round TEST 2026-12-07 (fullsize-clean): two rows for the length
++# SUPERSEDED by the [bhi-poll] block at the end of this file, which puts the upstream sbl_size
++# expression back; what this block still contributes is the [bhi-size] print.
++# mhi_load_image_bhi() is handed.  (1) The offer is the WHOLE file --
++#   size = firmware->size;
++# replaces the upstream size = fbc_download ? sbl_size : firmware->size, so the 512 KiB sbl_size
++# prefix no longer truncates it.  (2) One line prints the length that goes into BHI_IMGSIZE so the
++# register value can be read back from the log.  Nothing else changes: the clamp below (now a
++# no-op), the second-ELF split at sbl_size, the [bhi-diag]/[bhi-dump] rows, the wait, the register
++# order and every return value stay as they are.  Guard: the marker, and prepare.sh regenerates
++# boot.c from deps/, so the rows are re-applied here.
++python3 - <<'PY'
++p='out/mhi-src/boot.c'; s=open(p).read()
++if '[bhi-size]' in s:
++    raise SystemExit(0)
++OLD = ("\tsize = (mhi_cntrl->fbc_download) ? mhi_cntrl->sbl_size : firmware->size;\n"
++       "\n"
++       "\t/* SBL size provided is maximum size, not necessarily the image size */\n"
++       "\tif (size > firmware->size)\n"
++       "\t\tsize = firmware->size;\n")
++NEW = ("\t/* [bhi-size] Round TEST 2026-12-07: the offer carries the whole file, not the sbl_size prefix */\n"
++       "\tsize = firmware->size;\n"
++       "\n"
++       "\t/* SBL size provided is maximum size, not necessarily the image size */\n"
++       "\tif (size > firmware->size)\n"
++       "\t\tsize = firmware->size;\n"
++       "\n"
++       "\t/* [bhi-size] the length mhi_load_image_bhi() puts in BHI_IMGSIZE (mhi_buf->len) */\n"
++       "\tdev_err(dev, \"[bhi-size] offer=%u fw_size=%u sbl=%u\\n\",\n"
++       "\t\t(unsigned int)size, (unsigned int)firmware->size,\n"
++       "\t\t(unsigned int)mhi_cntrl->sbl_size);\n")
++assert s.count(OLD) == 1, 'bhi-size edit mark differs'
++open(p,'w').write(s.replace(OLD, NEW, 1))
++PY
++
++# [iova] One substitution in the copy of boot.c: the address the endpoint is handed in BHI_IMGADDR is
++# asked for (nw_bhi_img_addr, package/DbyPcie.cpp).  The IOVA experiment that made it answer 0xa0000000
++# is withdrawn together with the region-1 owner: nw_bhi_img_addr() answers the buffer's physical address
++# and prints "[iova] disabled, report=physical", so this writes exactly what upstream writes.  What stays
++# is the one row that says which of the two meanings the register value carries.  The size, the register
++# order, the doorbell, the wait and every return value are unchanged.
++# Guard: the marker, and prepare.sh regenerates boot.c from deps/, so the row is re-applied here.
++python3 - <<'PY'
++p='out/mhi-src/boot.c'; s=open(p).read()
++if '[iova]' in s:
++    raise SystemExit(0)
++OLD = ("\tmhi_write_reg(mhi_cntrl, base, BHI_IMGADDR_HIGH, upper_32_bits(mhi_buf->dma_addr));\n"
++       "\tmhi_write_reg(mhi_cntrl, base, BHI_IMGADDR_LOW, lower_32_bits(mhi_buf->dma_addr));\n")
++NEW = ("\t/* [iova] The address the endpoint is handed.  The board maps the IOVA in its inbound ATU\n"
++       "\t * and answers with the address to report; the physical buffer is unchanged and is what the\n"
++       "\t * board's pre-doorbell civac cleans.  Without a window the answer is dma_addr itself, so\n"
++       "\t * this writes exactly what it wrote before. */\n"
++       "\t{\n"
++       "\t\textern unsigned long long nw_bhi_img_addr(unsigned long long pa, unsigned long long size);\n"
++       "\t\tconst unsigned long long iova = nw_bhi_img_addr((unsigned long long)mhi_buf->dma_addr,\n"
++       "\t\t\t\t\t\t\t\t(unsigned long long)mhi_buf->len);\n"
++       "\t\tdev_err(dev, \"[iova] bhi image real=%llx report=%llx size=%u\\n\",\n"
++       "\t\t\t(unsigned long long)mhi_buf->dma_addr, iova, (unsigned int)mhi_buf->len);\n"
++       "\t\tmhi_write_reg(mhi_cntrl, base, BHI_IMGADDR_HIGH, upper_32_bits(iova));\n"
++       "\t\tmhi_write_reg(mhi_cntrl, base, BHI_IMGADDR_LOW, lower_32_bits(iova));\n"
++       "\t}\n")
++assert s.count(OLD) == 1, 'iova edit mark differs'
++open(p,'w').write(s.replace(OLD, NEW, 1))
++PY
++
++# [bhi-poll] Round TEST 2026-12-07 (bhi-poll-1207-1400): two edits to the generated copy of boot.c.
++#   (1) The wait for the boot interface's answer is sampled instead of merely waited on: the wait is
++#       taken in one-millisecond windows (so its dispatcher keeps running) and BHI_STATUS is read once
++#       per window; every change of its two high bits ("field") or of its whole value ("raw") becomes
++#       BHI_EXECENV (bhi + 0x28) and MHICTRL (regs + 0x38; bits[15:8] = MHISTATE, 0 PBL /
++#       1 SBL / 2 MISSION) are read in the same window and a change of either is a row as
++#       well; a failed read of those two is counted and never ends the loop.  The deadline
++#       (mhi_cntrl->timeout_ms), the exit condition (field != 0), the "Image transfer failed" row for
++#       field == 3 and the -ETIMEDOUT / -EIO returns are upstream's, unchanged.
++#   (2) The whole-file length of the previous round is withdrawn: the offer is the sbl_size prefix
++#       again (size = fbc_download ? sbl_size : firmware->size, i.e. 512 KiB).  The [bhi-size] print
++#       stays; the [bhi-diag]/[bhi-dump] rows, the S1 / FSR scan / ATU code and the timeouts do not
++#       move.
++# Guard: the marker, and prepare.sh regenerates boot.c from deps/, so the edits are re-applied here.
++python3 - <<'PY'
++p='out/mhi-src/boot.c'; s=open(p).read()
++if '[bhi-poll]' in s:
++    raise SystemExit(0)
++
++# (1) the offer carries the sbl_size prefix again, as upstream
++a = s.index('\t/* [bhi-size] Round TEST 2026-12-07: the offer carries the whole file')
++b = s.index('\tsize = firmware->size;\n', a) + len('\tsize = firmware->size;\n')
++assert b - a < 200, '[bhi-poll] size mark differs'
++s = s[:a] + r'''	/* [bhi-size] Round TEST 2026-12-07 (bhi-poll): the offer is the sbl_size prefix again, as upstream;
++	 * the whole-file length of the previous round is withdrawn, only this print is kept. */
++	size = (mhi_cntrl->fbc_download) ? mhi_cntrl->sbl_size : firmware->size;
++''' + s[b:]
++
++# (2) the wait is sampled
++mark = ('\t/* Wait for the image download to complete */\n'
++        '\tret = wait_event_timeout(mhi_cntrl->state_event,\n'
++        '\t\t\t   MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state) ||\n')
++assert s.count(mark) == 1, '[bhi-poll] wait mark differs'
++a = s.index(mark)
++b = s.index('\t\t\t   msecs_to_jiffies(mhi_cntrl->timeout_ms));\n', a)
++b += len('\t\t\t   msecs_to_jiffies(mhi_cntrl->timeout_ms));\n')
++assert 'BHI_STATUS_MASK' in s[a:b] and 'wait_event_timeout' in s[a:b], '[bhi-poll] wait span differs'
++s = s[:a] + r'''	/* Wait for the image download to complete -- sampled.
++	 *
++	 * [bhi-poll] The wait itself is kept -- it is taken in one-millisecond windows instead of one
++	 * long one, so the dispatcher it used to run keeps running and the endpoint is never gated by
++	 * this loop.  Once per window three registers are read, read-only: BHI_STATUS (0x2c, its two
++	 * high bits are "field"), BHI_EXECENV (bhi + 0x28, the boot loader's environment) and MHICTRL
++	 * (regs + 0x38, bits[15:8] are MHISTATE).  Every change of field, of raw, of EXECENV or of
++	 * MHICTRL becomes one row, at most 64 rows, then one summary row.  A failed EXECENV/MHICTRL
++	 * read is counted and the loop goes on; a failed BHI_STATUS read ends the wait exactly the
++	 * way a failed mhi_read_reg_field() ended it.  Nothing else moves: the deadline is
++	 * mhi_cntrl->timeout_ms, field != 0 ends the wait, field == 3 is still "Image transfer
++	 * failed" (-EIO) and a wait that only ran out of time still returns -ETIMEDOUT (ret == 0).
++	 * 0xffffffff in ee, mhiftl or mhistate means "never read successfully".
++	 */
++	{
++		const unsigned long t_poll0 = jiffies;
++		const unsigned long timeout_j = msecs_to_jiffies(mhi_cntrl->timeout_ms);
++		unsigned int samples = 0, rd_errs = 0, ee_errs = 0, mhi_errs = 0;
++		unsigned int last_field = ~0u;
++		u32 last_raw = 0xffffffffu, raw = 0, field = 0;
++		u32 ee = 0xffffffffu, mhi_raw = 0xffffffffu;
++		int ran_out = 0;
++
++		for (;;) {
++			const int rd_err = mhi_read_reg(mhi_cntrl, base, BHI_STATUS, &raw);
++			u32 ee_now = 0, mhi_now = 0;
++			int row = 0;
++
++			if (rd_err)
++				rd_errs++;
++
++			/* [bhi-poll] read-only: the environment the endpoint answers in */
++			if (mhi_read_reg(mhi_cntrl, base, BHI_EXECENV, &ee_now)) {
++				ee_errs++;
++			} else if (ee_now != ee) {
++				ee = ee_now;
++				row = 1;
++			}
++			if (!mhi_cntrl->regs ||
++			    mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHICTRL, &mhi_now)) {
++				mhi_errs++;
++			} else if (mhi_now != mhi_raw) {
++				mhi_raw = mhi_now;
++				row = 1;
++			}
++
++			if (!rd_err) {
++				field = (raw & BHI_STATUS_MASK) >> 30;
++				tx_status = field;
++			}
++
++			if (rd_err || row || field != last_field || raw != last_raw) {
++				if (samples < 64) {
++					dev_err(dev, "[bhi-poll] t=%ums field=%u raw=%08x ee=%u mhiftl=%08x\n",
++						jiffies_to_msecs(jiffies - t_poll0), field, raw,
++						ee, mhi_raw);
++					samples++;
++				}
++				last_field = field;
++				last_raw = raw;
++			}
++
++			/* the two ways the old wait ended without running out of time */
++			if (rd_err || tx_status ||
++			    MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))
++				break;
++
++			if (jiffies - t_poll0 >= timeout_j) {
++				ran_out = 1;
++				break;
++			}
++
++			/* one millisecond of the wait's own sleep, so its dispatcher keeps running */
++			(void)wait_event_timeout(mhi_cntrl->state_event, 0, msecs_to_jiffies(1));
++		}
++
++		if (ran_out) {
++			ret = 0;
++		} else {
++			ret = (int)(timeout_j - (jiffies - t_poll0));
++			if (ret <= 0)
++				ret = 1;
++		}
++
++		dev_err(dev, "[bhi-poll] samples=%u final_field=%u final_raw=%08x final_ee=%08x final_mhistate=%u\n",
++			samples, tx_status, raw, ee,
++			(mhi_raw & MHICTRL_MHISTATE_MASK) >> 8);
++		if (rd_errs || ee_errs || mhi_errs)
++			dev_err(dev, "[bhi-poll] rd_errs=%u ee_errs=%u mhi_errs=%u\n",
++				rd_errs, ee_errs, mhi_errs);
++	}
++''' + s[b:]
++assert '[bhi-poll]' in s, '[bhi-poll] rows missing'
++open(p,'w').write(s)
++PY
++
++# [bhiprobe] Round TEST 2026-12-08 (bhi-alive-1208): the wait is looked at ten milliseconds apart
++#   and every look also reads the endpoint's config-space vendor id (17cb = still there, ffff = gone),
++#   so "BHI block died" can be told apart from "device left the bus".  Observation only: no register
++#   write is added, removed or reordered, the deadline stays mhi_cntrl->timeout_ms, the BHI_STATUS read
++#   stays one per millisecond (it is the exit condition) and the sampled window stops at 200 samples.
++#   After the wait vendor id / device id / PCI_COMMAND / LNKSTA are read once and BHI_STATUS three
++#   times, 20 ms apart.  Rows only on change, at most 64, then one summary row.
++# Guard: the marker, and prepare.sh regenerates boot.c from deps/, so the edit is re-applied here.
++python3 - <<'PY'
++p='out/mhi-src/boot.c'; s=open(p).read()
++if '[bhiprobe]' in s:
++    raise SystemExit(0)
++OLD = '\t/* Wait for the image download to complete -- sampled.\n\t *\n\t * [bhi-poll] The wait itself is kept -- it is taken in one-millisecond windows instead of one\n\t * long one, so the dispatcher it used to run keeps running and the endpoint is never gated by\n\t * this loop.  Once per window three registers are read, read-only: BHI_STATUS (0x2c, its two\n\t * high bits are "field"), BHI_EXECENV (bhi + 0x28, the boot loader\'s environment) and MHICTRL\n\t * (regs + 0x38, bits[15:8] are MHISTATE).  Every change of field, of raw, of EXECENV or of\n\t * MHICTRL becomes one row, at most 64 rows, then one summary row.  A failed EXECENV/MHICTRL\n\t * read is counted and the loop goes on; a failed BHI_STATUS read ends the wait exactly the\n\t * way a failed mhi_read_reg_field() ended it.  Nothing else moves: the deadline is\n\t * mhi_cntrl->timeout_ms, field != 0 ends the wait, field == 3 is still "Image transfer\n\t * failed" (-EIO) and a wait that only ran out of time still returns -ETIMEDOUT (ret == 0).\n\t * 0xffffffff in ee, mhiftl or mhistate means "never read successfully".\n\t */\n\t{\n\t\tconst unsigned long t_poll0 = jiffies;\n\t\tconst unsigned long timeout_j = msecs_to_jiffies(mhi_cntrl->timeout_ms);\n\t\tunsigned int samples = 0, rd_errs = 0, ee_errs = 0, mhi_errs = 0;\n\t\tunsigned int last_field = ~0u;\n\t\tu32 last_raw = 0xffffffffu, raw = 0, field = 0;\n\t\tu32 ee = 0xffffffffu, mhi_raw = 0xffffffffu;\n\t\tint ran_out = 0;\n\n\t\tfor (;;) {\n\t\t\tconst int rd_err = mhi_read_reg(mhi_cntrl, base, BHI_STATUS, &raw);\n\t\t\tu32 ee_now = 0, mhi_now = 0;\n\t\t\tint row = 0;\n\n\t\t\tif (rd_err)\n\t\t\t\trd_errs++;\n\n\t\t\t/* [bhi-poll] read-only: the environment the endpoint answers in */\n\t\t\tif (mhi_read_reg(mhi_cntrl, base, BHI_EXECENV, &ee_now)) {\n\t\t\t\tee_errs++;\n\t\t\t} else if (ee_now != ee) {\n\t\t\t\tee = ee_now;\n\t\t\t\trow = 1;\n\t\t\t}\n\t\t\tif (!mhi_cntrl->regs ||\n\t\t\t    mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHICTRL, &mhi_now)) {\n\t\t\t\tmhi_errs++;\n\t\t\t} else if (mhi_now != mhi_raw) {\n\t\t\t\tmhi_raw = mhi_now;\n\t\t\t\trow = 1;\n\t\t\t}\n\n\t\t\tif (!rd_err) {\n\t\t\t\tfield = (raw & BHI_STATUS_MASK) >> 30;\n\t\t\t\ttx_status = field;\n\t\t\t}\n\n\t\t\tif (rd_err || row || field != last_field || raw != last_raw) {\n\t\t\t\tif (samples < 64) {\n\t\t\t\t\tdev_err(dev, "[bhi-poll] t=%ums field=%u raw=%08x ee=%u mhiftl=%08x\\n",\n\t\t\t\t\t\tjiffies_to_msecs(jiffies - t_poll0), field, raw,\n\t\t\t\t\t\tee, mhi_raw);\n\t\t\t\t\tsamples++;\n\t\t\t\t}\n\t\t\t\tlast_field = field;\n\t\t\t\tlast_raw = raw;\n\t\t\t}\n\n\t\t\t/* the two ways the old wait ended without running out of time */\n\t\t\tif (rd_err || tx_status ||\n\t\t\t    MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))\n\t\t\t\tbreak;\n\n\t\t\tif (jiffies - t_poll0 >= timeout_j) {\n\t\t\t\tran_out = 1;\n\t\t\t\tbreak;\n\t\t\t}\n\n\t\t\t/* one millisecond of the wait\'s own sleep, so its dispatcher keeps running */\n\t\t\t(void)wait_event_timeout(mhi_cntrl->state_event, 0, msecs_to_jiffies(1));\n\t\t}\n\n\t\tif (ran_out) {\n\t\t\tret = 0;\n\t\t} else {\n\t\t\tret = (int)(timeout_j - (jiffies - t_poll0));\n\t\t\tif (ret <= 0)\n\t\t\t\tret = 1;\n\t\t}\n\n\t\tdev_err(dev, "[bhi-poll] samples=%u final_field=%u final_raw=%08x final_ee=%08x final_mhistate=%u\\n",\n\t\t\tsamples, tx_status, raw, ee,\n\t\t\t(mhi_raw & MHICTRL_MHISTATE_MASK) >> 8);\n\t\tif (rd_errs || ee_errs || mhi_errs)\n\t\t\tdev_err(dev, "[bhi-poll] rd_errs=%u ee_errs=%u mhi_errs=%u\\n",\n\t\t\t\trd_errs, ee_errs, mhi_errs);\n\t}\n'
++NEW = '\t/* Wait for the image download to complete -- sampled, ten milliseconds apart.\n\t *\n\t * [bhiprobe] Observation only.  No register write is added, removed or reordered; the wait\n\t * keeps the shape the previous round gave it -- one-millisecond windows so its dispatcher\n\t * keeps running, the deadline mhi_cntrl->timeout_ms, and the same three ways to end (a failed\n\t * BHI_STATUS read, field != 0, a PM error state) with the same -ETIMEDOUT / ret arithmetic.\n\t * What changes is what the wait is asked while it waits:\n\t *   - BHI_STATUS is still read every one millisecond, because it is the exit condition and\n\t *     its latency must not move; every change of field or of raw becomes a row at once.\n\t *   - once every ten milliseconds BHI_EXECENV (bhi + 0x28), MHICTRL (regs + 0x38, bits[15:8]\n\t *     = MHISTATE) and the endpoint\'s config-space vendor id (0x00, low half) are read; a\n\t *     change of any of them is a row too.  The vendor id is the alive/dead witness: 17cb =\n\t *     the endpoint still answers, ffff = it no longer does, anything else = a device answered\n\t *     but it is not the endpoint.\n\t *   - the sampled window stops at 200 samples (~2000 ms); past it the loop keeps waiting\n\t *     silently, so the wait lives exactly as long as it lived before.\n\t * At most 64 rows, then one summary row with the sample count and the first and last values.\n\t * Every read below is read-only; a failed EXECENV/MHICTRL/config read is counted and never\n\t * ends the loop, and only the BHI_STATUS one ends it, exactly as before.\n\t */\n\t{\n\t\tconst unsigned long t_poll0 = jiffies;\n\t\tconst unsigned long timeout_j = msecs_to_jiffies(mhi_cntrl->timeout_ms);\n\t\tconst unsigned long sample_j = msecs_to_jiffies(10);\n\t\tunsigned long t_last_sample = t_poll0 - sample_j;\n\t\tunsigned int samples = 0, rows = 0;\n\t\tunsigned int rd_errs = 0, ee_errs = 0, mhi_errs = 0, cfg_errs = 0;\n\t\tunsigned int last_field = ~0u;\n\t\tu32 last_raw = 0xffffffffu, raw = 0, field = 0;\n\t\tu32 ee = 0xffffffffu, mhi_raw = 0xffffffffu, vid = 0xffffffffu;\n\t\tu32 f_field = 0xffffffffu, f_raw = 0xffffffffu, f_ee = 0xffffffffu;\n\t\tu32 f_mhi = 0xffffffffu, f_vid = 0xffffffffu;\n\t\tint ran_out = 0;\n\t\t/* [bhiprobe] the board\'s read-only config-space accessor (package/DbyPcie.cpp) */\n\t\textern int dby_pcie_cfg_read(int off, int size, unsigned int *v);\n\n\t\tfor (;;) {\n\t\t\tconst int rd_err = mhi_read_reg(mhi_cntrl, base, BHI_STATUS, &raw);\n\t\t\tint row = 0;\n\n\t\t\tif (rd_err)\n\t\t\t\trd_errs++;\n\n\t\t\tif (!rd_err) {\n\t\t\t\tfield = (raw & BHI_STATUS_MASK) >> 30;\n\t\t\t\ttx_status = field;\n\t\t\t\tif (field != last_field || raw != last_raw)\n\t\t\t\t\trow = 1;\n\t\t\t}\n\n\t\t\t/* [bhiprobe] every ten milliseconds: the environment, MHISTATE, the vendor id */\n\t\t\tif ((long)(jiffies - t_last_sample) >= (long)sample_j) {\n\t\t\t\tu32 ee_now = 0, mhi_now = 0, vid_now = 0;\n\n\t\t\t\tt_last_sample = jiffies;\n\t\t\t\tif (samples < 200)\n\t\t\t\t\tsamples++;\n\n\t\t\t\tif (mhi_read_reg(mhi_cntrl, base, BHI_EXECENV, &ee_now)) {\n\t\t\t\t\tee_errs++;\n\t\t\t\t} else if (ee_now != ee) {\n\t\t\t\t\tee = ee_now;\n\t\t\t\t\trow = 1;\n\t\t\t\t}\n\t\t\t\tif (!mhi_cntrl->regs ||\n\t\t\t\t    mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHICTRL, &mhi_now)) {\n\t\t\t\t\tmhi_errs++;\n\t\t\t\t} else if (mhi_now != mhi_raw) {\n\t\t\t\t\tmhi_raw = mhi_now;\n\t\t\t\t\trow = 1;\n\t\t\t\t}\n\t\t\t\t/* [bhiprobe] read-only: 17cb = still there, ffff = gone */\n\t\t\t\tif (dby_pcie_cfg_read(0x00, 4, &vid_now)) {\n\t\t\t\t\tcfg_errs++;\n\t\t\t\t} else if (vid_now != vid) {\n\t\t\t\t\tvid = vid_now;\n\t\t\t\t\trow = 1;\n\t\t\t\t}\n\t\t\t\tif (samples == 1) {\n\t\t\t\t\tf_field = field;\n\t\t\t\t\tf_raw = raw;\n\t\t\t\t\tf_ee = ee;\n\t\t\t\t\tf_mhi = mhi_raw;\n\t\t\t\t\tf_vid = vid;\n\t\t\t\t}\n\t\t\t}\n\n\t\t\tif (rd_err || row) {\n\t\t\t\tif (rows < 64) {\n\t\t\t\t\tdev_err(dev, "[bhiprobe] t=%ums field=%u raw=%08x ee=%08x mhiftl=%08x vid=%04x%s\\n",\n\t\t\t\t\t\tjiffies_to_msecs(jiffies - t_poll0), field, raw,\n\t\t\t\t\t\tee, mhi_raw, vid & 0xffffu,\n\t\t\t\t\t\trd_err ? " rd_err" : "");\n\t\t\t\t\trows++;\n\t\t\t\t}\n\t\t\t\tlast_field = field;\n\t\t\t\tlast_raw = raw;\n\t\t\t}\n\n\t\t\t/* the two ways the old wait ended without running out of time */\n\t\t\tif (rd_err || tx_status ||\n\t\t\t    MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))\n\t\t\t\tbreak;\n\n\t\t\tif (jiffies - t_poll0 >= timeout_j) {\n\t\t\t\tran_out = 1;\n\t\t\t\tbreak;\n\t\t\t}\n\n\t\t\t/* one millisecond of the wait\'s own sleep, so its dispatcher keeps running */\n\t\t\t(void)wait_event_timeout(mhi_cntrl->state_event, 0, msecs_to_jiffies(1));\n\t\t}\n\n\t\tif (ran_out) {\n\t\t\tret = 0;\n\t\t} else {\n\t\t\tret = (int)(timeout_j - (jiffies - t_poll0));\n\t\t\tif (ret <= 0)\n\t\t\t\tret = 1;\n\t\t}\n\n\t\tdev_err(dev, "[bhiprobe] summary samples=%u rows=%u ms=%u first[field=%u raw=%08x ee=%08x mhiftl=%08x vid=%04x] last[field=%u raw=%08x ee=%08x mhiftl=%08x vid=%04x]\\n",\n\t\t\tsamples, rows, jiffies_to_msecs(jiffies - t_poll0),\n\t\t\tf_field, f_raw, f_ee, f_mhi, f_vid & 0xffffu,\n\t\t\ttx_status, raw, ee, mhi_raw, vid & 0xffffu);\n\t\tif (rd_errs || ee_errs || mhi_errs || cfg_errs)\n\t\t\tdev_err(dev, "[bhiprobe] rd_errs=%u ee_errs=%u mhi_errs=%u cfg_errs=%u\\n",\n\t\t\t\trd_errs, ee_errs, mhi_errs, cfg_errs);\n\n\t\t/* [bhiprobe] after the wait, win or lose: is the endpoint still on the bus? */\n\t\t{\n\t\t\tu32 vdid = 0xffffffffu, cmd = 0xffffffffu, cap = 0;\n\t\t\tu32 lnk = 0xffffffffu;\n\t\t\tu32 st[3] = { 0xffffffffu, 0xffffffffu, 0xffffffffu };\n\t\t\tunsigned int i;\n\n\t\t\tif (dby_pcie_cfg_read(0x00, 4, &vdid))\n\t\t\t\tvdid = 0xffffffffu;\n\t\t\tif (dby_pcie_cfg_read(0x04, 2, &cmd))\n\t\t\t\tcmd = 0xffffffffu;\n\t\t\t/* walk the capability list from 0x34 to the PCIe capability (id 0x10), LNKSTA at +0x12 */\n\t\t\tif (dby_pcie_cfg_read(0x34, 1, &cap) == 0 && (cap & 0xffu) >= 0x40u) {\n\t\t\t\tu32 at = cap & 0xffu, hops = 0;\n\n\t\t\t\tlnk = 0;\n\t\t\t\twhile (hops++ < 16 && at >= 0x40u) {\n\t\t\t\t\tu32 id = 0, nxt = 0, v = 0;\n\n\t\t\t\t\tif (dby_pcie_cfg_read((int)at, 1, &id) ||\n\t\t\t\t\t    dby_pcie_cfg_read((int)at + 1, 1, &nxt))\n\t\t\t\t\t\tbreak;\n\t\t\t\t\tif ((id & 0xffu) == 0x10u) {\n\t\t\t\t\t\tif (dby_pcie_cfg_read((int)at + 0x12, 2, &v) == 0)\n\t\t\t\t\t\t\tlnk = v & 0xffffu;\n\t\t\t\t\t\tbreak;\n\t\t\t\t\t}\n\t\t\t\t\tif ((nxt & 0xffu) == at)\n\t\t\t\t\t\tbreak;\n\t\t\t\t\tat = nxt & 0xffu;\n\t\t\t\t}\n\t\t\t}\n\t\t\tdev_err(dev, "[bhiprobe] after: vendor=%04x device=%04x command=%04x lnksta=%04x speed=%u width=%u linkup=%u\\n",\n\t\t\t\tvdid & 0xffffu, (vdid >> 16) & 0xffffu, cmd & 0xffffu,\n\t\t\t\tlnk & 0xffffu, lnk & 0xfu, (lnk >> 4) & 0x3fu, (lnk >> 11) & 1u);\n\n\t\t\tfor (i = 0; i < 3; i++) {\n\t\t\t\tif (i)\n\t\t\t\t\t(void)wait_event_timeout(mhi_cntrl->state_event, 0,\n\t\t\t\t\t\t\t\t msecs_to_jiffies(20));\n\t\t\t\tst[i] = 0xffffffffu;\n\t\t\t\t(void)mhi_read_reg(mhi_cntrl, base, BHI_STATUS, &st[i]);\n\t\t\t}\n\t\t\tdev_err(dev, "[bhiprobe] after: bhi_status 0/20/40ms=%08x %08x %08x\\n",\n\t\t\t\tst[0], st[1], st[2]);\n\t\t}\n\t}\n'
++assert s.count(OLD) == 1, '[bhiprobe] wait mark differs: %u' % s.count(OLD)
++s = s.replace(OLD, NEW, 1)
++assert '[bhiprobe]' in s, '[bhiprobe] rows missing'
++assert 'dby_pcie_cfg_read' in s and 'mhi_write_reg' in s, '[bhiprobe] write set changed'
++open(p,'w').write(s)
++PY
++
++# [lowaddr] Round TEST 2026-12-07 (lowaddr-1207-1410): one variable, the address in BHI_IMGADDR.
++#   (1) mhi_alloc_bhi_buffer() asks the board for its low-physical-address image buffer first
++#       (package/DbyWifiStack.cpp nw_bhi_low_img_buf: 512 KiB, page aligned, physically contiguous,
++#       bounded by a physical mask) and only allocates with dma_alloc_coherent() when the board has
++#       none.  The pointer it hands over is the buffer the firmware is memcpy'd into further down
++#       mhi_load_image_bhi(), so there is no second copy and no second cache action to forget.
++#   (2) mhi_free_bhi_buffer() returns only an arena allocation to dma_free_coherent(): the board's
++#       buffer is owned for the life of the boot (nw_bhi_low_owner).
++# Everything else in boot.c is untouched: the register order, the size, the [bhi-poll] wait, the
++# civac (which gains a second source range in package/DbyWifiStack.cpp preBhiHook), the second-ELF
++# split and every return value.
++# Guard: the marker, and prepare.sh regenerates boot.c from deps/, so the edits are re-applied here.
++python3 - <<'PY'
++p='out/mhi-src/boot.c'; s=open(p).read()
++if '[lowaddr]' in s:
++    raise SystemExit(0)
++
++a = s.index('\tmhi_buf->len = alloc_size;\n')
++b = s.index('\tif (!mhi_buf->buf)\n\t\tgoto error_alloc_segment;\n', a)
++old = s[a:b]
++assert old.count('\n') == 3, '[lowaddr] alloc span differs'
++assert 'dma_alloc_coherent(mhi_cntrl->cntrl_dev, mhi_buf->len,' in old, '[lowaddr] alloc mark differs'
++assert '&mhi_buf->dma_addr, GFP_KERNEL);' in old, '[lowaddr] alloc mark 2 differs'
++new = ('\tmhi_buf->len = alloc_size;\n'
++       '\t/* [lowaddr] the board\'s low-physical-address image buffer, when it has one; the\n'
++       '\t * allocation below the brace is the arena path of every previous round, unchanged,\n'
++       '\t * and is what runs when the board answers null.  The firmware is copied into this\n'
++       '\t * pointer by mhi_load_image_bhi(), so the endpoint reads the same bytes the crate\n'
++       '\t * holds - there is no second copy that could be forgotten. */\n'
++       '\t{\n'
++       '\t\textern void *nw_bhi_low_img_buf(unsigned int size, unsigned long long *pa);\n'
++       '\t\tmhi_buf->buf = nw_bhi_low_img_buf((unsigned int)mhi_buf->len,\n'
++       '\t\t\t\t\t\t  (unsigned long long *)&mhi_buf->dma_addr);\n'
++       '\t}\n'
++       '\tif (!mhi_buf->buf)\n'
++       '\t\tmhi_buf->buf = dma_alloc_coherent(mhi_cntrl->cntrl_dev, mhi_buf->len,\n'
++       '\t\t\t\t\t\t  &mhi_buf->dma_addr, GFP_KERNEL);\n')
++s = s[:a] + new + s[b:]
++
++old_free = ('\tdma_free_coherent(mhi_cntrl->cntrl_dev, mhi_buf->len, mhi_buf->buf, mhi_buf->dma_addr);\n'
++            '\tkfree(image_info->mhi_buf);\n'
++            '\tkfree(image_info);\n')
++assert s.count(old_free) == 1, '[lowaddr] free mark differs'
++new_free = ('\t/* [lowaddr] only an arena allocation goes back to dma_free_coherent(); the board\'s\n'
++            '\t * low buffer is owned for the life of the boot and is never handed back. */\n'
++            '\t{\n'
++            '\t\textern int nw_bhi_low_owner(void *p);\n'
++            '\t\tif (!nw_bhi_low_owner(mhi_buf->buf))\n'
++            '\t\t\tdma_free_coherent(mhi_cntrl->cntrl_dev, mhi_buf->len, mhi_buf->buf,\n'
++            '\t\t\t\t\t  mhi_buf->dma_addr);\n'
++            '\t}\n'
++            '\tkfree(image_info->mhi_buf);\n'
++            '\tkfree(image_info);\n')
++s = s.replace(old_free, new_free, 1)
++
++assert '[lowaddr]' in s, '[lowaddr] edits missing'
++open(p,'w').write(s)
++PY
++
++# [fixedbuf] Round TEST 2026-12-07 (fixedbuf-1207-1900): one variable, where the BHI image buffer sits.
++#   (1) mhi_alloc_bhi_buffer() asks the board for the fixed-offset buffer first (package/DbyWifiStack.cpp
++#       nw_bhi_fixed_img_buf: the same 512 KiB sbl_size prefix, at arena offset 0x1000000 - the place the
++#       vendor's own boot loader reports for its firmware buffer, 0xa0000000 + 16 MiB), then for the low
++#       buffer, and only then allocates with dma_alloc_coherent() inside the arena.  Each rung is asked in
++#       the order it was asked before, so a board that answers null to the new one walks exactly the path
++#       this file had.
++#   (2) one row in mhi_fw_load_bhi() says the fixed buffer is the one the endpoint is handed: the
++#       physical address, the IOVA that goes into BHI_IMGADDR and the size.
++# Everything else in boot.c is untouched: the register order, the size, the [bhi-poll] wait, the civac,
++# the second-ELF split and every return value.
++# Guard: the marker, and prepare.sh regenerates boot.c from deps/, so the edits are re-applied here.
++python3 - <<'PY'
++p='out/mhi-src/boot.c'; s=open(p).read()
++if '[fixedbuf]' in s:
++    raise SystemExit(0)
++
++old_alloc = ('\t\textern void *nw_bhi_low_img_buf(unsigned int size, unsigned long long *pa);\n'
++             '\t\tmhi_buf->buf = nw_bhi_low_img_buf((unsigned int)mhi_buf->len,\n'
++             '\t\t\t\t\t\t  (unsigned long long *)&mhi_buf->dma_addr);\n')
++assert s.count(old_alloc) == 1, '[fixedbuf] alloc mark differs'
++new_alloc = ('\t\textern void *nw_bhi_fixed_img_buf(unsigned int size, unsigned long long *pa);\n'
++             '\t\textern void *nw_bhi_low_img_buf(unsigned int size, unsigned long long *pa);\n'
++             '\t\t/* [fixedbuf] the fixed-offset buffer first, then the low one, and only if neither\n'
++             '\t\t * answers the arena allocation below.  All three are the same 512 KiB sbl_size prefix. */\n'
++             '\t\tmhi_buf->buf = nw_bhi_fixed_img_buf((unsigned int)mhi_buf->len,\n'
++             '\t\t\t\t\t\t     (unsigned long long *)&mhi_buf->dma_addr);\n'
++             '\t\tif (!mhi_buf->buf)\n'
++             '\t\t\tmhi_buf->buf = nw_bhi_low_img_buf((unsigned int)mhi_buf->len,\n'
++             '\t\t\t\t\t\t\t  (unsigned long long *)&mhi_buf->dma_addr);\n')
++s = s.replace(old_alloc, new_alloc, 1)
++
++old_write = '\t\tmhi_write_reg(mhi_cntrl, base, BHI_IMGADDR_HIGH, upper_32_bits(iova));\n'
++assert s.count(old_write) == 1, '[fixedbuf] imgaddr mark differs: %u' % s.count(old_write)
++new_write = ('\t\t{\n'
++             '\t\t\textern int nw_bhi_fixed_owner(void *p);\n'
++             '\t\t\tif (nw_bhi_fixed_owner((void *)mhi_buf->buf))\n'
++             '\t\t\t\tdev_err(dev, "[fixedbuf] handed pa=%llx iova=%llx size=%u\\n",\n'
++             '\t\t\t\t\t(unsigned long long)mhi_buf->dma_addr, iova,\n'
++             '\t\t\t\t\t(unsigned int)mhi_buf->len);\n'
++             '\t\t}\n'
++             + old_write)
++s = s.replace(old_write, new_write, 1)
++
++assert '[fixedbuf]' in s, '[fixedbuf] edits missing'
++open(p,'w').write(s)
++PY

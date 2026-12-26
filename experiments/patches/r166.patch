@@ -1,0 +1,51 @@
+--- a/drivers/ShengHidInput/NativeHidInput.cpp
++++ b/drivers/ShengHidInput/NativeHidInput.cpp
+@@ -253,6 +253,7 @@
+ #endif
+     }
+     uint32_t lastSeq=0;
++    bool touchAllocWarned=false;
+     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
+     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
+@@ -311,14 +312,27 @@
+             f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
+             ++slot;edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
+         }
++        if(!slot)return;
++        report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
++        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
++        // R166: withBytes failure means no report could have reached HID.
++        // Preserve the last submitted set for the next published snapshot.
++        if(!buffer) {
++            native_hid_input_observed(6,kIOReturnNoMemory);
++            native_touch_hid_reports=native_touch_hid_reports+1;
++            if(!self->touchAllocWarned) {
++                self->touchAllocWarned=true;
++                IOLog("[R166 touch] report allocation failed, previous contacts retained\n");
++            }
++            return;
++        }
++        // Once submitted the delivery status can be ambiguous. Commit before
++        // calling into the family, as before, so reentry sees the new set.
+         for(unsigned j=0;j<TOUCH_FINGERS;++j) {
+             self->prevIds[j]=j<downCount?nextIds[j]:-1;
+             if(j<downCount){self->prevX[j]=nextX[j];self->prevY[j]=nextY[j];}
+         }
+-        if(!slot)return;
+-        report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
+-        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+-        IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
++        IOReturn result=self->submitReport(buffer);
+         OSSafeReleaseNULL(buffer);
+         native_hid_input_observed(6,result);
+         native_touch_hid_reports=native_touch_hid_reports+1;
+@@ -397,7 +411,7 @@
+             memcpy(combined,touchDescriptor,sizeof(touchDescriptor));
+             memcpy(combined+sizeof(touchDescriptor),descriptor,sizeof(descriptor));
+             size=sizeof(combined);
+-            IOLog("NativeHidInput: R118 FIFO touch+consumer no-keyboard bytes=%u\n",(unsigned)size);
++            IOLog("NativeHidInput: R118 FIFO touch+consumer no-keyboard bytes=%u R166 lift\n",(unsigned)size);
+         } else {size=sizeof(descriptor);memcpy(combined,descriptor,size);}
+         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
+         return *out?kIOReturnSuccess:kIOReturnNoMemory;

@@ -1,0 +1,43 @@
+--- a/package/KeyStoreProbe.cpp
++++ b/package/KeyStoreProbe.cpp
+@@ -68,7 +68,18 @@
+     native_aks_opens = native_aks_opens + 1;
+     aks_publish();
+ }
++// R148: system-wide result counters, no caller IDs or argument data.
++// Rows are approximate snapshots because the client calls can overlap.
++uint32_t dby_aks_outcomes[9];
+ void native_aks_call(uint32_t selector, int32_t result) {
++    if (selector == 8 || selector == 10 || selector == 11) {
++        unsigned i = selector == 8 ? 0 : selector == 10 ? 3 : 6;
++        __atomic_fetch_add(&dby_aks_outcomes[i], 1u, __ATOMIC_RELAXED);
++        if (result) {
++            __atomic_fetch_add(&dby_aks_outcomes[i+1], 1u, __ATOMIC_RELAXED);
++            __atomic_store_n(&dby_aks_outcomes[i+2], (uint32_t)result, __ATOMIC_RELAXED);
++        }
++    }
+     native_aks_calls = native_aks_calls + 1;
+     if (selector < 96) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
+     aks_publish();
+--- a/package/DbyBluetooth.cpp
++++ b/package/DbyBluetooth.cpp
+@@ -22,6 +22,7 @@
+ #include <stdarg.h>
+ #include <stdint.h>
+ #include <string.h>
++extern "C" uint32_t dby_aks_outcomes[9];
+ #include "qbt.h"
+ #include "qbt_geni.h"
+ #include "qbt_transport.h"
+@@ -791,6 +792,11 @@
+                 if (t >= nextLog) {
+                     nextLog = t + 10000000000ULL;
+                     logf("[R133 SCAN] le=%u ext=%u classic=%u logged=%u malformed=%llu backpressure=%llu hwerr=%llu", scanLegacy, scanExtended, inquiryRows, eventLogs, s.malformed, s.backpressure, s.hardware_errors);
++                    unsigned counts[9];
++                    for (unsigned i=0; i<9; ++i)
++                        counts[i]=__atomic_load_n(&dby_aks_outcomes[i], __ATOMIC_RELAXED);
++                    logf("[R148 STATUS] s8=%u,%u,%x s10=%u,%u,%x s11=%u,%u,%x",
++                         counts[0],counts[1],counts[2],counts[3],counts[4],counts[5],counts[6],counts[7],counts[8]);
+                     logf("[R137 COUNTS] acl=%u,%u att=%u,%u smp=%u,%u notify=%u stopped=%u,%u", profileTx.acl, profileRx.acl, profileTx.att, profileRx.att, profileTx.smp, profileRx.smp, profileRx.notifications, unsigned(profileTx.stopped), unsigned(profileRx.stopped));
+                     if (qbt_transport_activity[0] || qbt_transport_activity[1] ||
+                         qbt_transport_activity[2] || qbt_transport_activity[3]) {

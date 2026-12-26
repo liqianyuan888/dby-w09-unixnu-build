@@ -1,0 +1,36 @@
+--- a/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
++++ b/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+@@ -881,9 +881,16 @@
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
+         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
++        // 1/60 s heartbeat (int-210: refresh=0). Publish the requested 60 Hz fallback explicitly as well as the existing high-rate mode.
+         unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
+-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        if(primary && hz==60) {
++            // R149: same fixed refresh contract as the 120 Hz path. No panel or DSI writes.
++            const bool published=native_legacy_set_refresh_properties(this);
++            OSObject *value=copyProperty("IOMFBDisplayRefresh");
++            kprintf("[R149 refresh] hz=%u publish_rc=%u present=%u\n",
++                    hz,unsigned(published),unsigned(value!=nullptr));
++            OSSafeReleaseNULL(value);
++        } else if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+     bool isMainDisplay() override {return primary;}
+@@ -895,12 +902,12 @@
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
+-        if(hz<=60 || hz>240)return true;
++        if(hz<60 || hz>240)return true;
+         unsigned locked=0;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+         words[0]=interval;words[1]=machTime;
+-        /* R85: panel has no VRR; always report fixed 120Hz (max == min) so CoreAnimation never drops to 24/60Hz. */
++        /* Fixed-rate panel. Apply the same interval to both bounds at 60 and 120 Hz. */
+         (void)fixed; (void)locked;
+         words[2]=interval;words[3]=machTime;
+         native_legacy_vsync_observed(5,hz);

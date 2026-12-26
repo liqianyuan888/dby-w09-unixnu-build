@@ -1,0 +1,11 @@
+--- a/board.toml
++++ b/board.toml
+@@ -899,7 +899,7 @@
+   # "BHIe programming for RDDM" 与 "contexts programmed before the image"，与 gts 记录的两个坑一致。
+   "dby-wifi-quirks=31",
+   "sheng-gpu-metal=1",
+-  "sheng-vsync=60",
++  "sheng-vsync=120",
+   # Boot arguments that are deliberately NOT passed, so a later reader does not add them back blindly.
+   # Dropped by this rebase to fit the 1000-byte cap (scripts/unixnu/payload.py:34-36); the merged list
+   # had reached 1067 bytes with 54 arguments and the owner chose these two:

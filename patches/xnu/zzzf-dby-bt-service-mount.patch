@@ -1,0 +1,180 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7217,6 +7217,14 @@
+ /* The flashlight plug-in overlay below: the stage and status of its mount, the same ladder as the four addons above. */
+ volatile int native_gpu_addon5_stage = 0;
+ volatile int native_gpu_addon5_status = -1;
++/* DBY-W09 Bluetooth service launchd cache mount (/private/var/ngpu/wifi-xpc -> /System/Library/xpc). */
++volatile int native_gpu_addon6_stage = 0;
++volatile int native_gpu_addon6_status = -1;
++static int dby_wifi_xpc_written;
++static char dby_addon_last_written[192];
++volatile int dby_addon_full_sync = -1;
++extern int dby_preload_read_gpu_addon(const uint8_t **out_data, uint64_t *out_size) __attribute__((weak_import));
++extern void dby_preload_free_gpu_addon(const uint8_t *data, uint64_t size) __attribute__((weak_import));
+ /* DbyTorch (package/DbyTorch/DbyTorchIos.h), on boards that link it: publishes the capture service and the
+  * /product/camera flash property, or not, from what the overlay shows. */
+ extern void dby_torch_ios_commit(int plugin_visible) __attribute__((weak_import));
+@@ -7414,10 +7422,17 @@
+ static void
+ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ {
+ 	const uint8_t *addon = NULL;
+ 	uint64_t bytes = 0;
++	int dby_owned_addon = 0;
+ 	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &bytes)) {
+-		return;
++		if (dby_preload_read_gpu_addon && dby_preload_read_gpu_addon(&addon, &bytes) == 0 && addon && bytes >= 24) {
++			dby_owned_addon = 1;
++			printf("dby addon: loaded from preload FAT (%llu bytes)\n", (unsigned long long)bytes);
++		} else {
++			printf("dby addon: preload FAT read unavailable\n");
++			return;
++		}
+ 	}
+ 	uint32_t count = 0;
+ 	uint64_t total = 0;
+@@ -7491,9 +7507,30 @@
+ 			native_gpu_addon_error = error;
+ 		} else {
+ 			native_gpu_addon_written++;
++			strlcpy(dby_addon_last_written, path, sizeof(dby_addon_last_written));
++			printf("dby addon: wrote %s (%llu bytes)\n", name, (unsigned long long)size);
++			if (!strncmp(name, "wifi-xpc/", 9)) {
++				dby_wifi_xpc_written++;
++			}
+ 		}
+ 		at += (packed + 7) & ~7ULL;
+ 	}
++	if (native_gpu_addon_written > 0 && dby_addon_last_written[0]) {
++		vnode_t synced = NULLVP;
++		int sync_error = vnode_lookup(dby_addon_last_written, VNODE_LOOKUP_NOFOLLOW, &synced, ctx);
++		if (!sync_error) {
++			sync_error = VNOP_IOCTL(synced, F_FULLFSYNC, (caddr_t)NULL, 0, ctx);
++			vnode_put(synced);
++		}
++		dby_addon_full_sync = sync_error;
++		printf("dby addon: full sync rc=%d (%d written, last %s)\n", sync_error, native_gpu_addon_written, dby_addon_last_written);
++	}
++	printf("dby addon: install done files=%d written=%d same=%d failed=%d err=%d wifi_xpc=%d\n",
++	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
++	    native_gpu_addon_failed, native_gpu_addon_error, dby_wifi_xpc_written);
++	if (dby_owned_addon && dby_preload_free_gpu_addon) {
++		dby_preload_free_gpu_addon(addon, bytes);
++	}
+ }
+ /* The OS cryptex where iPadOS looks for it. The root volume's entries for cryptex content are links into /System/Cryptexes/OS, which
+  * leads to /private/preboot/Cryptexes/OS; WebKit's processes are ExtensionKit extensions reached that way
+@@ -7712,6 +7749,20 @@
+ 			dby_camera_ios_publish();
+ 		}
+ 	}
++	/* DBY-W09 Bluetooth service launchd cache mount: overlay /private/var/ngpu/wifi-xpc onto /System/Library/xpc
++	 * when gpu-addon=1 is active. Defer on the boot that rewrites wifi-xpc/ so PID 1 never hangs on a fresh cache
++	 * write; the next boot mounts it cleanly after F_FULLFSYNC committed the files to UFS. */
++	if (dby_wifi_xpc_written > 0) {
++		native_gpu_addon6_stage = 6;
++		native_gpu_addon6_status = dby_wifi_xpc_written;
++		printf("dby bt: wifi-xpc written this boot (%d files): launchd cache mount deferred to next boot\n", dby_wifi_xpc_written);
++	} else {
++		static const char wifi_xpc_source[] = "/private/var/ngpu/wifi-xpc", wifi_xpc_point[] = "/System/Library/xpc";
++		native_gpu_addon_mount(p, scratch, 0xa00, wifi_xpc_source, sizeof(wifi_xpc_source), wifi_xpc_point, sizeof(wifi_xpc_point),
++		    "/System/Library/xpc/extensions.plist", "/System/Library/xpc/launchd.plist",
++		    &native_gpu_addon6_stage, &native_gpu_addon6_status);
++		printf("dby bt: launchd cache mount stage %d status %d\n", native_gpu_addon6_stage, native_gpu_addon6_status);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -81,6 +81,7 @@
+ #include <sys/reason.h>
+ #include <sys/uio_internal.h>
+ #include <sys/vnode_internal.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ 
+ 
+@@ -1227,12 +1228,41 @@
+ 	return error;
+ }
+ 
++/* DBY-W09 (zzzf-dby-bt-service-mount.patch): when gpu-addon=1 is active, exempt the board's owner-trusted
++ * Bluetooth userland binaries at their exact Data paths from Sandbox's process-exec* check and AMFI launch
++ * constraints (security/mac_process.c). AMFI still verifies their signatures against the owner trust cache. */
++int dby_bt_service_exec_exempt(struct vnode *vp);
++int
++dby_bt_service_exec_exempt(struct vnode *vp)
++{
++	static const char *const exempt[] = {
++		"/private/var/ngpu/bt-bin/BlueTool",
++		"/private/var/ngpu/bt-bin/bluetoothd",
++	};
++	uint32_t enabled = 0;
++	char path[64];
++	int length = sizeof(path);
++	if (!vp || !PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
++		return 0;
++	}
++	if (vn_getpath(vp, path, &length) != 0) {
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(exempt) / sizeof(exempt[0]); i++) {
++		if (strcmp(path, exempt[i]) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
+ int
+ mac_vnode_check_exec(vfs_context_t ctx, struct vnode *vp,
+     struct image_params *imgp)
+ {
+ 	kauth_cred_t cred;
+ 	int error = 0;
++	const int dby_exempt = dby_bt_service_exec_exempt(vp);
+ 
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+@@ -1260,7 +1290,7 @@
+ 			}
+ 
+ 			mpo_vnode_check_exec_t *hook = mpc->mpc_ops->mpo_vnode_check_exec;
+-			if (hook == NULL) {
++			if (hook == NULL || (dby_exempt && strcmp(mpc->mpc_name, "Sandbox") == 0)) {
+ 				continue;
+ 			}
+ 
+@@ -1281,7 +1311,7 @@
+ 				}
+ 
+ 				mpo_vnode_check_exec_t *hook = mpc->mpc_ops->mpo_vnode_check_exec;
+-				if (hook == NULL) {
++				if (hook == NULL || (dby_exempt && strcmp(mpc->mpc_name, "Sandbox") == 0)) {
+ 					continue;
+ 				}
+ 
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -898,11 +898,16 @@
+ // entry are valid: the constraint category of an owner or cryptex binary is not the platform one. The original release
+ // AMFI ignores its own amfi_* boot arguments, so the check is cleared here when the board asks for it. An option of the
+ // instrumented board only: the boot argument, not the default, decides.
++int dby_bt_service_exec_exempt(struct vnode *vp);   /* security/mac_vfs.c */
++
+ int
+ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+ {
+ 	uint32_t skip = 0;
+ 	if (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) {
++		return 0;
++	}
++	if (dby_bt_service_exec_exempt(imgp->ip_vp)) {
+ 		return 0;
+ 	}
+ 	char *fatal_failure_desc = NULL;
