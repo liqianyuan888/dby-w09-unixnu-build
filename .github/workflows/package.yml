@@ -255,6 +255,21 @@ jobs:
                   n += 1
           print(f'clang warning compatibility: patched {n} scripts')
           PY
+      # The addon's render server primes Metal libraries in the background. With no
+      # list, PrimeShaders.h scans the directories its sandbox reaches at 90 s after
+      # the device opens, holding a CPU for seconds and stalling frames; stat'ing a
+      # list is cheap. Build the list from the exact OS and SystemOS images this run
+      # fetched, before package.sh builds the plugin that embeds it.
+      - name: GPU prime list
+        working-directory: device
+        run: |
+          set -euo pipefail
+          (cd ../UniXNU && ./unixnu defconfig dby_w09_defconfig -D ../device && ./unixnu tree -D ../device)
+          TREE=$(ls -d ../UniXNU/out/dby-w09/$OS_PROFILE/dby_w09/tree | head -1)
+          IMAGES=../UniXNU/out/ipsw/21H461
+          ls -l "$IMAGES"/*.dmg
+          python3 scripts/make-prime-list.py --images "$IMAGES" --output "$TREE/build/prime-list.txt"
+          wc -l "$TREE/build/prime-list.txt"
       - name: package
         working-directory: device
         env:
