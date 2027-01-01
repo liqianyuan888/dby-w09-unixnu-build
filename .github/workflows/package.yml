@@ -53,6 +53,34 @@ jobs:
         with:
           path: device
           submodules: recursive
+      # The controller has no flash: its 0x30000-byte W2599Z1100 image has to be
+      # embedded in DbyTouch, and vendor firmware never enters Git. Seven repository
+      # secrets carry the base64 image in 40,000-character parts.
+      - name: touch firmware
+        env:
+          DBY_TOUCH_FW_B64_0: ${{ secrets.DBY_TOUCH_FW_B64_0 }}
+          DBY_TOUCH_FW_B64_1: ${{ secrets.DBY_TOUCH_FW_B64_1 }}
+          DBY_TOUCH_FW_B64_2: ${{ secrets.DBY_TOUCH_FW_B64_2 }}
+          DBY_TOUCH_FW_B64_3: ${{ secrets.DBY_TOUCH_FW_B64_3 }}
+          DBY_TOUCH_FW_B64_4: ${{ secrets.DBY_TOUCH_FW_B64_4 }}
+          DBY_TOUCH_FW_B64_5: ${{ secrets.DBY_TOUCH_FW_B64_5 }}
+          DBY_TOUCH_FW_B64_6: ${{ secrets.DBY_TOUCH_FW_B64_6 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, hashlib, os, pathlib
+          parts = [os.environ[f'DBY_TOUCH_FW_B64_{i}'] for i in range(7)]
+          if not all(parts):
+              raise SystemExit('missing DBY_TOUCH_FW_B64_0..6 repository secrets')
+          raw = base64.b64decode(''.join(parts), validate=True)
+          digest = hashlib.sha256(raw).hexdigest()
+          if len(raw) != 0x30000 or digest != '1464ccc4776798df8afe4f49d30d2dd0f964628b2e8d5f303228f2109483b7c7':
+              raise SystemExit(f'unexpected touch firmware: {len(raw)} bytes, sha256 {digest}')
+          out = pathlib.Path('device/.cache/firmware/novatek/nt36523_Z1100.bin')
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_bytes(raw)
+          print(f'touch firmware ready: {len(raw)} bytes sha256 {digest}')
+          PY
       # The board builds against the dby-w09 line of the core, not the public main: board.toml
       # selects QcomXnuUsbDebug, which only that line's components.toml carries, and the build stops
       # with "unixnu: unknown component: QcomXnuUsbDebug" on main. That line lives on gitee and its

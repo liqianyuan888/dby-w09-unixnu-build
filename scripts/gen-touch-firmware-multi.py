@@ -36,8 +36,13 @@ LEN = 0x30000
 
 # project, file, ILM (off, sram, len, crc), DLM (off, sram, len, crc)
 PROJECTS = (
+    # 2027-01-01: this unit's HOS 4.2 vendor/lib64/libafehalW2599Z1100.so
+    # (sha256 93ec3136cae0f51c32e2bbc30feb0f93c51ced4d0ace236502e6ed6380de1dc6)
+    # embeds an image whose own header records ILM 0x146A3 / CRC 0x982A680F and
+    # DLM 0x0BC47 / CRC 0x688E0AF0.  The previous pin was 0x146AB / 0x428647E2
+    # from an older stock package; the uploader reads these values from the table.
     ('W2599Z1100', 'nt36523_Z1100.bin',
-     (0x00200, 0x000000, 0x146AB, 0x428647E2), (0x22000, 0x020000, 0x0BC47, 0x45718EE7)),
+     (0x00200, 0x000000, 0x146A3, 0x982A680F), (0x22000, 0x020000, 0x0BC47, 0x688E0AF0)),
     ('W2599Z1300', 'nt36523_Z1300.bin',
      (0x00200, 0x000000, 0x147B7, 0xC9DDC415), (0x22000, 0x020000, 0x0BC47, 0x48FA918D)),
     ('W2599Z2700', 'nt36523_Z2700.bin',
