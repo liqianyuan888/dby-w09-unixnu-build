@@ -250,6 +250,23 @@ jobs:
       # same pinned revisions needs the runner's own state written down: which commit the translator's
       # checkout is on, whether that checkout is clean, what the patch files hash to, and what git
       # itself answers for the two patches the bridge applies first.
+      # release's boot.img carries the 208 MiB payload ramdisk, but this board's boot
+      # partition is only 96 MiB. The payload is flashed to preload; make the
+      # UEFI-only boot image that the device actually boots from its boot partition.
+      - name: UEFI-only boot image
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          set -euo pipefail
+          W=$(ls -d ../UniXNU/out/dby-w09/$OS_PROFILE/dby_w09 | head -1)
+          python3 ../UniXNU/unixnu bootimg --os "$OS_PROFILE" -D "$PWD" \
+            --uefi ../uefi-dby_w09 \
+            --dtb "$W/device-tree/hardware.dtb" \
+            --ramdisk none \
+            --output "$W/boot-uefi/boot.img"
+          ls -l "$W/boot-uefi/boot.img"
+          shasum -a 256 "$W/boot-uefi/boot.img"
       - name: bridge patch state
         if: always()
         run: |
@@ -326,7 +343,8 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           path: |
-            UniXNU/out/dby-w09/*/*/boot/boot.img
+            UniXNU/out/dby-w09/*/*/boot-uefi/boot.img
+            UniXNU/out/dby-w09/*/*/boot-uefi/boot.json
             UniXNU/out/dby-w09/*/*/payload/payload.img
             UniXNU/out/dby-w09/*/*/kernel/kernel.macho
             UniXNU/out/dby-w09/*/*/package.manifest.json

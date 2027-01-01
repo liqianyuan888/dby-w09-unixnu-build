@@ -290,6 +290,10 @@ archives = [
 source = "device:dts/dby_w09.dts"
 include_dirs = ["soc:dts"]
 
+# compile_hardware() writes ctx.work/device-tree/hardware.dtb (relative to tree/).
+[bootimg]
+dtb = "../device-tree/hardware.dtb"
+
 # ---------------------------------------------------------------------------
 # firmware：uefi-sheng/UniXNUPkg 派生的 Mu-Silicium 移植（Platforms/Huawei/dby_w09Pkg）。
 # 我们的 UEFI 编译链目前在 VM 里手动跑，所以 [firmware] 只是把产物路径写对，
